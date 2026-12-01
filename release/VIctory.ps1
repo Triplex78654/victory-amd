@@ -8,7 +8,12 @@ Add-Type -Namespace VIctoryLauncher -Name Con -MemberDefinition '[DllImport("ker
 if (-not $NoGui -and -not $Warm) { [void][VIctoryLauncher.Con]::ShowWindow([VIctoryLauncher.Con]::GetConsoleWindow(), 0) }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
-$Exe = Join-Path $Root 'victory.exe'
+# Release zip: victory.exe beside this script; a dev checkout: the cargo build.
+$ExeRel = if (Test-Path -LiteralPath (Join-Path $Root 'victory.exe')) { 'victory.exe' } else { '..\target\release\victory.exe' }
+$Exe = Join-Path $Root $ExeRel
+# Saves and shader cache outside the release folder: they outlive updates and need no write access there.
+$DataDir = Join-Path $env:LOCALAPPDATA 'victory\data'
+$CacheDir = Join-Path $env:LOCALAPPDATA 'victory\cache'
 $Ini = Join-Path $Root 'victory.ini'
 $Repo = 'eikkapine/victory-amd'
 $GameExeName = 'game_scarlett_master.exe'
@@ -239,7 +244,7 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
 function Set-GameEnv($s, $tier) {
     Get-ChildItem env: | Where-Object Name -match '^(VICTORY|MIMALLOC)_' | ForEach-Object { Remove-Item "env:$($_.Name)" }
     $env:VICTORY_GAME_DIR = $s.GameDir
-    $env:VICTORY_CACHE_DIR = "$Root\cache"; $env:VICTORY_DATA_DIR = "$Root\data"; $env:VICTORY_FIDELITYFX_DIR = "$Root\fidelityfx"
+    $env:VICTORY_CACHE_DIR = $CacheDir; $env:VICTORY_DATA_DIR = $DataDir; $env:VICTORY_FIDELITYFX_DIR = "$Root\fidelityfx"
     $env:VICTORY_LOG = 'info'
     foreach ($m in @($Base, $tier.Env)) { foreach ($k in $m.Keys) { Set-Item "env:$k" ([string]$m[$k]) } }
 }
@@ -258,18 +263,18 @@ function Test-Ready($s) {
     $true
 }
 
-# A new release unpacked into a new folder starts with no saves: offer the newest saves found in a
-# sibling folder (an older VIctory release next to this one). Copies, never moves.
+# No saves in $DataDir yet: offer the newest saves of the old layout, <release>\data, in this folder or a
+# sibling one (an older VIctory release next to this one). Copies, never moves.
 function Copy-OldSaves {
     $rel = "data\$TitleId\saves"
-    if (Test-Path -LiteralPath (Join-Path $Root $rel)) { return }
+    if (Test-Path -LiteralPath (Join-Path $DataDir "$TitleId\saves")) { return }
     $old = Get-ChildItem -LiteralPath (Split-Path $Root) -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -ne $Root -and (Test-Path -LiteralPath (Join-Path $_.FullName $rel)) } |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName $rel) } |
         Sort-Object { (Get-Item -LiteralPath (Join-Path $_.FullName $rel)).LastWriteTime } -Descending | Select-Object -First 1
     if (-not $old) { return }
     if ((Show-Msg "No saves in this folder yet. Copy your saves from`n$($old.FullName)?" 'YesNo' 'Question') -ne 'Yes') { return }
-    New-Item -ItemType Directory -Force (Join-Path $Root "data\$TitleId") | Out-Null
-    Copy-Item -LiteralPath (Join-Path $old.FullName $rel) (Join-Path $Root "data\$TitleId") -Recurse
+    New-Item -ItemType Directory -Force (Join-Path $DataDir $TitleId) | Out-Null
+    Copy-Item -LiteralPath (Join-Path $old.FullName $rel) (Join-Path $DataDir $TitleId) -Recurse
 }
 
 # Ultrawide: on a monitor wider than 16:9 the community mod VI-Ultrawide (resolution, FOV, HUD) is fetched once
@@ -355,9 +360,9 @@ function New-PrepCmd($hw, $pause) {
     $end = if ($pause) { @('echo.', 'echo Done. You can close this window.', 'pause') } else { @() }
     @('@echo off', 'title Preparing shaders (first time after an update: several minutes)',
       'echo Step 1/2: translating shaders (skips what is done)...',
-      ".\victory.exe shaders `"%VICTORY_GAME_DIR%\shaders.rpf`" `"%VICTORY_GAME_DIR%\$GameExeName`"",
+      ".\$ExeRel shaders `"%VICTORY_GAME_DIR%\shaders.rpf`" `"%VICTORY_GAME_DIR%\$GameExeName`"",
       'echo Step 2/2: compiling pipelines (skips what is done)...',
-      ".\victory.exe warm --jobs $jobs") + $end + @('(goto) 2>nul & del "%~f0"') | Set-Content -LiteralPath $cmd -Encoding ASCII
+      ".\$ExeRel warm --jobs $jobs") + $end + @('(goto) 2>nul & del "%~f0"') | Set-Content -LiteralPath $cmd -Encoding ASCII
     $cmd
 }
 
@@ -369,33 +374,33 @@ function Start-Warm($s, $hw) {
 
 function Reset-Shaders {
     if (Get-Process victory -ErrorAction SilentlyContinue) { Show-Msg 'Close the game first, then use Fix Shaders.' 'OK' 'Warning' | Out-Null; return }
-    if (-not (Test-Path -LiteralPath "$Root\cache")) { Show-Msg 'There is no shader cache to reset. Run Warm Shaders to build one.' | Out-Null; return }
-    $old = "$Root\cache-old-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-    Move-Item -LiteralPath "$Root\cache" $old
+    if (-not (Test-Path -LiteralPath $CacheDir)) { Show-Msg 'There is no shader cache to reset. Run Warm Shaders to build one.' | Out-Null; return }
+    $old = "$CacheDir-old-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+    Move-Item -LiteralPath $CacheDir $old
     # Keep only the newest moved-aside cache (names sort by time).
-    Get-ChildItem -LiteralPath $Root -Directory -Filter 'cache-old-*' | Sort-Object Name -Descending | Select-Object -Skip 1 | Remove-Item -Recurse -Force
+    Get-ChildItem -LiteralPath (Split-Path $CacheDir) -Directory -Filter 'cache-old-*' | Sort-Object Name -Descending | Select-Object -Skip 1 | Remove-Item -Recurse -Force
     Show-Msg "Shader cache moved to $(Split-Path $old -Leaf). Run Warm Shaders next." | Out-Null
 }
 
 function Import-Save {
     $d = New-Object Windows.Forms.OpenFileDialog -Property @{ Filter = 'Save (zip)|*.zip'; Title = 'Pick a save zip (SARCxxxx~...zip)' }
     if ($d.ShowDialog() -ne 'OK') { return }
-    $slot = Join-Path $Root "data\$TitleId\saves\0009000000000001\00000000-0000-0000-0000-0000$($TitleId.ToLower())"
+    $slot = Join-Path $DataDir "$TitleId\saves\0009000000000001\00000000-0000-0000-0000-0000$($TitleId.ToLower())"
     $tmp = Join-Path $env:TEMP "victory-save-$(Get-Random)"
     try {
         Expand-Archive -LiteralPath $d.FileName -DestinationPath $tmp
         $dirs = @(Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -match '^(SARC\d+|Player)~')
         if (-not $dirs.Count) { Show-Msg 'No save slots found in that zip (expected SARC...~ or Player~ folders). Nothing was imported.' 'OK' 'Error' | Out-Null; return }
         # Replace the whole save, never merge: leftover SARC folders (or .bak copies) beside the imported
-        # ones make the game reject the slot. The previous save goes to data\save-backup-<time>, outside
+        # ones make the game reject the slot. The previous save goes to $DataDir\save-backup-<time>, outside
         # the folders the game reads; so does its storage folder when the zip brings one.
-        $backup = Join-Path $Root "data\save-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        $backup = Join-Path $DataDir "save-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
         if (Test-Path -LiteralPath $slot) { New-Item -ItemType Directory -Force $backup | Out-Null; Move-Item -LiteralPath $slot (Join-Path $backup 'slot') }
         New-Item -ItemType Directory -Force $slot | Out-Null
         foreach ($x in $dirs) { Copy-Item -LiteralPath $x.FullName (Join-Path $slot $x.Name) -Recurse }
         $storage = @(Get-ChildItem -LiteralPath $tmp -Directory -Recurse | Where-Object Name -eq 'storage') | Select-Object -First 1
         if ($storage) {
-            $to = Join-Path $Root "data\$TitleId\storage"
+            $to = Join-Path $DataDir "$TitleId\storage"
             if (Test-Path -LiteralPath $to) { New-Item -ItemType Directory -Force $backup | Out-Null; Move-Item -LiteralPath $to (Join-Path $backup 'storage') }
             Copy-Item -LiteralPath $storage.FullName $to -Recurse
         }
