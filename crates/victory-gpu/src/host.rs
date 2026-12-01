@@ -13076,7 +13076,10 @@ mod refresh_tests {
         let data = memory(4 * PAGE);
         let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
         copy.update(region, 4 * PAGE);
-        assert_eq!(copy.take_dirty(), [(0, 4 * PAGE)], "all of it, though zeros are no change");
+        // 256 KiB: `take_all` takes the four 64 KiB parts on several threads, in any order.
+        let first = copy.take_dirty();
+        assert_eq!(first.iter().map(|r| r.1 - r.0).sum::<usize>(), 4 * PAGE, "each byte once");
+        assert_eq!(crate::shadow::joined(first), [(0, 4 * PAGE)], "all of it, though zeros are no change");
         // What the relay does: shader writes into title memory, and into the
         // CPU's side.
         crate::watch::landing(region + PAGE + 640, 64);
