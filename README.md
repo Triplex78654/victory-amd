@@ -38,7 +38,7 @@ The launcher detects your GPU generation, VRAM, RAM and CPU threads and picks se
 | F3 overlay at start | Off, On | F3 toggles it in game either way |
 | Mouse and keyboard | On, Off | |
 | Ultrawide | Off, On | Auto: on a monitor wider than 16:9 the free VI-Ultrawide mod is downloaded once (hash-checked) for the right resolution, FOV and HUD |
-| Advanced switches | `VICTORY_NAME=value` or `MIMALLOC_NAME=value` pairs | `;` separated (values may contain spaces); for testing only |
+| Advanced switches | `VICTORY_<NAME>=value` or `MIMALLOC_<NAME>=value` pairs | `;` separated (values may contain spaces); for testing only |
 
 | Button | What it does |
 |---|---|

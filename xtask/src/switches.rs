@@ -102,3 +102,10 @@ fn a_longer_name_does_not_read_a_shorter_one() {
     ];
     assert_eq!(unread(&documented, &sources), ["VICTORY_LATE_WAIT"]);
 }
+
+#[test]
+fn placeholders_are_not_names_but_every_name_counts() {
+    assert!(names("`VICTORY_<NAME>=value`").is_empty());
+    let found: Vec<String> = names("VICTORY_NAME").into_iter().collect();
+    assert_eq!(found, ["VICTORY_NAME"]);
+}
