@@ -64,12 +64,9 @@ impl Fields {
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias
-                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
+            MipLODBias: (if self.bias.is_nan() { 0.0 } else { self.bias }
+                + if self.mip != 0 && reduction != 1 { upscale_bias() } else { 0.0 })
+            .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX),
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
@@ -104,6 +101,23 @@ pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
         }
         .is_ok()
             && options.AnisoFilterWithPointMipSupported.as_bool()
+    })
+}
+
+/// Added to the LOD bias of samplers with mips that do not compare
+/// (`VICTORY_LOD_BIAS`, -3 to 0; unset: 0): a world drawn at 1280x720 and
+/// upscaled to 1920x1080 picks its texture levels for 720p, a level blurrier
+/// than the output wants (the upscaler's own advice is log2(720/1080) - 1,
+/// about -1.6). Samplers in root signatures keep the title's: a bias there
+/// would name every pipeline anew.
+fn upscale_bias() -> f32 {
+    static BIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *BIAS.get_or_init(|| {
+        std::env::var("VICTORY_LOD_BIAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|b| b.is_finite())
+            .map_or(0.0, |b| b.clamp(-3.0, 0.0))
     })
 }
 
