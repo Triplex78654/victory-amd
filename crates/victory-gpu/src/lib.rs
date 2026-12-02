@@ -36,6 +36,12 @@ mod wc;
 mod census;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+/// mimalloc where `copystat`'s counting allocator does not put it underneath:
+/// without this a release build had the `mimalloc` feature on and the
+/// Windows heap as its allocator (no mimalloc in the executable).
+#[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
