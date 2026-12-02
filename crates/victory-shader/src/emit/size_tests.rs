@@ -155,6 +155,53 @@ fn the_size_of_a_heap_texture_nothing_reads() {
     }
 }
 
+/// Read marks (`super::shader::read_marks_slot`): the same pass, translated
+/// with them, stores at the picked texture's slot (1) the frame the host
+/// wrote (0 here, past the buffer's end) plus one, through the view at the
+/// last slot of the heap (twins from 4: slot 7); a table's view marks
+/// nothing. Without them the translation is the one it was.
+#[test]
+fn a_texture_picked_from_the_heap_marks_its_slot_read() {
+    use super::host::{Dispatch, Host, Root};
+    let words = [TABLE, FROM_HEAP, SIZES, STORE].concat();
+    let translate = |marks: bool| {
+        super::shader::RAW_VIEWS_HERE.set(Some(4));
+        super::shader::READ_MARKS_HERE.set(Some(marks));
+        let shader = build(&words, (8, 0));
+        super::shader::RAW_VIEWS_HERE.set(None);
+        super::shader::READ_MARKS_HERE.set(None);
+        shader.expect("translates")
+    };
+    let (plain, marked) = (translate(false), translate(true));
+    assert_ne!(plain.dxil, marked.dxil, "the marks change the translation");
+    let (one, texels) = ([[0.0; 4]; 1], [[0.0; 4]; 15]);
+    // (The store goes through the table's third entry's twin, slot 6.)
+    let views = [
+        View::Texture(1, 1, &one),
+        View::Texture(5, 3, &texels),
+        View::Texture(1, 1, &one),
+        View::Texture(1, 1, &one),
+        View::Texture(1, 1, &one),
+        View::Texture(1, 1, &one),
+        View::RawUav(2),
+        View::RawUav(8),
+    ];
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&marked).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let ud = vec![0u32; marked.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(&root, &pso, &Dispatch { roots: vec![(0, Root::Constants(ud))], views: &views, samplers: &[], groups: [1, 1, 1] })
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(out[0][..2], [5, 3], "{label}");
+        assert_eq!(out[1], [0, 1, 0, 0, 0, 0, 0, 0], "{label}");
+    }
+}
+
 /// Without the height nothing tells a 2D texture from the others: taken for
 /// one, as most are. A volume's depth or an array's layers are no 2D
 /// texture's.

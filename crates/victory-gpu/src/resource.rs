@@ -1259,6 +1259,9 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// Its host copy was let go after its slots were made null for it
+    /// ([`let_go_idle`], `VICTORY_EVICT_UNREAD`), and not made again since.
+    slotted: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1788,6 +1791,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
+        if r.host.slotted.swap(false, Relaxed) {
+            SLOTTED[3].fetch_add(1, Relaxed);
+            SLOTTED[4].fetch_add(host.bytes, Relaxed);
+        }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
@@ -2305,13 +2312,44 @@ const STALE_CHECKS: usize = 1024;
 /// and their bytes.
 pub(crate) static STALE_GONE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Since the start (`VICTORY_EVICT_UNREAD`, [`evict_unread`]): slots made
+/// null so that the host copy they held could go; such copies let go, and
+/// their bytes; of them, made again, and their bytes (the thrash); slots
+/// the card's marks showed read after they were made null, queued again.
+pub(crate) static SLOTTED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Frames a placed texture's host copy goes unasked for, and its slots
+/// unread by shaders as the card's marks say (`crate::reads`), before, while
+/// the card is over its keep line ([`let_go_idle`]'s pressured sweep), the
+/// slots of the title's heap that show it are made null so that it can be
+/// let go too (`VICTORY_EVICT_UNREAD_FRAMES`, 300; `VICTORY_EVICT_UNREAD=0`:
+/// never, as before: such a copy stayed until the title unmapped its memory,
+/// and while driving the copies grew to 5.8 GB, the card to 10.8 GB of a
+/// 10.4 GB budget, with 6,000-8,000 textures a minute refused). `None`
+/// without marks (a host heap without raw twins).
+pub(crate) fn evict_unread() -> Option<u64> {
+    (crate::reads::on() && victory_shader::emit::read_marks_slot().is_some()).then(crate::reads::frames)
+}
+
+/// Whether a host copy is held by nothing but the `cleared` slots just made
+/// null for it (their references wait to be dropped, or are already): one
+/// holder on the host (`strong`) and `references` to its texture, one of
+/// them its own.
+fn held_by_slots_alone(strong: usize, references: u32, cleared: u32) -> bool {
+    strong == 1 && cleared > 0 && references <= 1 + cleared
+}
+
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
+    use windows::core::Interface;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // Slots made null that shaders read after all: queued again.
+    let again = crate::descriptor::read_again(crate::frame::current());
+    SLOTTED[5].fetch_add(u64::from(again), Relaxed);
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2405,8 +2443,14 @@ pub(crate) fn let_go_idle() {
     let mut lock_checks = 0usize;
     let mut stale_checks = 0usize;
     let began = std::time::Instant::now();
+    // Copies held by more than their title texture, perhaps by slots alone
+    // (`VICTORY_EVICT_UNREAD`): the title texture, where its memory starts,
+    // the host texture; and their bytes.
+    let unread_frames = evict_unread();
+    let mut slotted: Vec<(usize, u64, usize)> = Vec::new();
+    let mut slotted_bytes = 0u64;
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
+        if bytes + slotted_bytes >= most || (most != u64::MAX && lock_checks >= PRESSURE_MAX_LOCK_CHECKS) {
             break;
         }
         looked += 1;
@@ -2459,6 +2503,17 @@ pub(crate) fn let_go_idle() {
                     r.host.used.store(0, Relaxed);
                     made.take()
                 } else {
+                    // Held by more than its title texture: perhaps by slots
+                    // alone, which are made null after the loop.
+                    if let (Some(frames), Some((host, _))) = (unread_frames, made.as_ref())
+                        && most != u64::MAX
+                        && r.host.placed.load(Relaxed)
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::long_ago(used, 0, frames)
+                    {
+                        slotted.push((at, r.data() as u64, host.texture.as_raw() as usize));
+                        slotted_bytes += host.bytes;
+                    }
                     None
                 }
             }
@@ -2477,6 +2532,66 @@ pub(crate) fn let_go_idle() {
                 first = Some(at);
             }
             crate::host::retire(host);
+        }
+    }
+    // Their slots become null, with the table's lock let go: elsewhere a
+    // slot's lock is taken first and the table's under it. What they held
+    // is retired, and dropped once the lists sent before have run; the
+    // copies they alone held go the same way.
+    drop(all);
+    if !slotted.is_empty() {
+        let frame = crate::frame::current();
+        let cleared: Vec<(usize, usize, u32)> = slotted
+            .into_iter()
+            .filter_map(|(at, start, texture)| {
+                let n = crate::descriptor::let_go_slots(start, texture, frame)?;
+                (n > 0).then_some((at, texture, n))
+            })
+            .collect();
+        crate::host::flush_retired_tls();
+        let all = textures();
+        for (at, texture, n) in cleared {
+            SLOTTED[0].fetch_add(u64::from(n), Relaxed);
+            if !all.contains(&at) {
+                continue;
+            }
+            // SAFETY: in the table, under its lock (as above).
+            let r = unsafe { &*(at as *const Resource) };
+            let gone = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let alone = made.as_ref().is_some_and(|(host, _)| {
+                    host.texture.as_raw() as usize == texture
+                        && unread_frames
+                            .is_some_and(|frames| crate::host::long_ago(r.host.used.load(Relaxed), 0, frames))
+                        && held_by_slots_alone(
+                            std::sync::Arc::strong_count(host),
+                            crate::host::references(&host.texture),
+                            n,
+                        )
+                });
+                if alone {
+                    crate::texture::unstage(at as This);
+                    r.host.wanted.store(u32::MAX, Relaxed);
+                    r.host.used.store(0, Relaxed);
+                    made.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                r.host.slotted.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                SLOTTED[1].fetch_add(1, Relaxed);
+                SLOTTED[2].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                crate::host::retire(host);
+            }
         }
     }
     if most != u64::MAX {
@@ -3065,6 +3180,7 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
+            slotted: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -3745,6 +3861,17 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A copy whose slots were just made null goes only if nothing but
+    /// those slots and itself still holds its texture.
+    #[test]
+    fn a_copy_goes_when_only_its_cleared_slots_held_it() {
+        assert!(held_by_slots_alone(1, 3, 2));
+        assert!(held_by_slots_alone(1, 1, 2)); // their references already dropped
+        assert!(!held_by_slots_alone(1, 4, 2)); // a list or another slot holds it
+        assert!(!held_by_slots_alone(2, 1, 2)); // in use on the host
+        assert!(!held_by_slots_alone(1, 1, 0)); // no slot was made null
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

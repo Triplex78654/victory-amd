@@ -883,6 +883,48 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// [`host::HostHeap::read_again`] in every view heap made, once per read-back
+/// of the marks (`crate::reads::last`): how many slots were queued again.
+#[cfg(windows)]
+pub(crate) fn read_again(frame: u64) -> u32 {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = crate::reads::last();
+    if last == 0 || SEEN.swap(last, std::sync::atomic::Ordering::Relaxed) == last {
+        return 0;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut again = 0;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(h as *const Heap) };
+        if let Some(Some(host)) = heap.host.get()
+            && !heap.samplers()
+        {
+            again += host.read_again(frame);
+        }
+    }
+    again
+}
+
+/// [`host::HostHeap::let_go_slots`] in every view heap made: how many slots
+/// were made null, or `None` if a draw read one through a table lately, or
+/// the card's marks do not say no shader read one lately.
+#[cfg(windows)]
+pub(crate) fn let_go_slots(start: u64, texture: usize, frame: u64) -> Option<u32> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut gone = 0;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(h as *const Heap) };
+        if let Some(Some(host)) = heap.host.get()
+            && !heap.samplers()
+        {
+            gone += host.let_go_slots(start, texture, frame)?;
+        }
+    }
+    Some(gone)
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]

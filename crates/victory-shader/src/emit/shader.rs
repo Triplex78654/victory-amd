@@ -223,6 +223,44 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Read marks (the host's `VICTORY_EVICT_UNREAD`): a shader that picks a texture from the view
+/// heap itself, at an index it computes (not through a table: the host knows a table's slots
+/// from the draw), stores at dword `index` of a raw buffer the frame the host wrote at dword
+/// [`READ_MARKS_EPOCH`], plus one (0: never read). The host views that buffer at the last slot
+/// of its view heaps, past the last raw twin ([`read_marks_slot`]), reads it back every few
+/// frames and lets go of textures only slots no shader read for a while show. Indices past
+/// [`READ_MARKS_SLOTS`] store nothing (a raw view drops writes past its end).
+pub const READ_MARKS_SLOTS: u32 = 1 << 21;
+/// See [`READ_MARKS_SLOTS`].
+pub const READ_MARKS_EPOCH: u32 = READ_MARKS_SLOTS;
+/// Bytes of the read marks' buffer.
+pub const READ_MARKS_BYTES: u32 = (READ_MARKS_SLOTS + 1) * 4;
+
+/// See [`READ_MARKS_SLOTS`]: whether shaders translated now mark their picks.
+static READ_MARKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`READ_MARKS`].
+    pub(crate) static READ_MARKS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`READ_MARKS_SLOTS`]. Part of the translation: the shader cache keys on it.
+pub fn set_read_marks(on: bool) {
+    READ_MARKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The view heap slot shaders translated now store read marks through (the last slot of a heap
+/// with raw twins), or `None`: they mark nothing.
+pub fn read_marks_slot() -> Option<u32> {
+    #[cfg(test)]
+    let on = READ_MARKS_HERE.get().unwrap_or_else(|| READ_MARKS.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(test))]
+    let on = READ_MARKS.load(std::sync::atomic::Ordering::Relaxed);
+    let first = raw_views();
+    (on && first != 0).then(|| 2 * first - 1)
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,

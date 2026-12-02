@@ -8076,6 +8076,7 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
+                self.mark_read(src, index, sampler, props);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -8129,6 +8130,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
+                self.mark_read(src, phi, sampler, props);
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
@@ -8148,6 +8150,7 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
+                self.mark_read(src, index, sampler, props);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
             }
@@ -8156,10 +8159,51 @@ impl<'a> Lower<'a> {
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
+                self.mark_read(src, index, sampler, props);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
             }
         }
+    }
+
+    /// For the host's read marks ([`super::shader::read_marks_slot`]): a texture picked from
+    /// the view heap itself at title slot `index` marks that slot read in this frame. Table
+    /// picks are not marked: the draw tells the host those slots. One load and one store
+    /// where the handle is made (once per block and descriptor); every lane of a uniform pick
+    /// stores the same dword.
+    fn mark_read(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) {
+        // DXIL resource kinds 1 (1D) to 9 (cube array): textures, read or written.
+        const TEXTURES: std::ops::RangeInclusive<u32> = 1..=9;
+        let Some(marks) = super::shader::read_marks_slot() else { return };
+        let from_heap = |leaf: &&Source| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                return false;
+            };
+            self.scalar
+                .get(load)
+                .and_then(|a| self.x.native.layout.get(a.param))
+                .is_some_and(|p| p.root == RootType::ResourceHeap)
+        };
+        if sampler || !TEXTURES.contains(&(props.0 & 0xFF)) || !src.leaves().iter().any(from_heap) {
+            return;
+        }
+        let c = self.cur;
+        let at = self.s.m.i32(marks);
+        let h = self.s.heap_handle_at(c, at, false, false, (11 | 0x1000, 0), true);
+        let (iu, one, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+        let epoch_at = self.s.m.i32(super::shader::READ_MARKS_EPOCH * 4);
+        let res = self.s.t.res_ret;
+        let epoch = self
+            .s
+            .op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, epoch_at, iu, one, align]);
+        let epoch = self.s.m.extract(c, epoch, 0);
+        let epoch = self.as_int(epoch);
+        let k1 = self.s.m.i32(1);
+        let stamp = self.s.m.bin(c, Bin::Add, epoch, k1);
+        let k2 = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, index, k2);
+        let void = self.s.t.void;
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, byte, iu, stamp, iu, iu, iu, one, align]);
     }
 
     /// The heap index to read descriptor `src` at, `index` being the title's:

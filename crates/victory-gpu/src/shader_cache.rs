@@ -143,6 +143,12 @@ fn build() -> [u8; BUILD_LEN] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Texture read marks (`VICTORY_EVICT_UNREAD`, on by default): only
+        // when on, so `VICTORY_EVICT_UNREAD=0` is served the translations
+        // cached before them.
+        if victory_shader::emit::read_marks_slot().is_some() {
+            bytes.extend_from_slice(b"VICTORY_EVICT_UNREAD=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

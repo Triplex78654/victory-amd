@@ -348,6 +348,10 @@ pub(crate) struct HostHeap {
     /// one of them stood in the queue of textures picked by index, ahead
     /// of or behind the ones shaders do pick by index.
     tabled: Vec<std::sync::atomic::AtomicU32>,
+    /// Title slots made null because only they held their texture and no
+    /// shader had read them for a while (`crate::reads`), with the frame:
+    /// [`HostHeap::read_again`] queues the ones read since.
+    unread: Mutex<std::collections::HashMap<u32, u64>>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
@@ -1116,6 +1120,14 @@ const COPIED_GRACE: u64 = 4;
 
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
+
+/// Whether a slot with [`HostHeap::tabled`] stamp `stamp` was a table's
+/// within the last `frames` frames before `frame` (0: never).
+fn tabled_within(stamp: u32, frame: u64, frames: u64) -> bool {
+    let stamp = stamp & !TABLED_READ;
+    let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+    stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= frames
+}
 
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
@@ -1921,6 +1933,8 @@ pub(crate) fn probe_view_limit() {
         let twins = raw_twins() && fits(2 * scale * RAW_TWINS);
         if twins {
             victory_shader::emit::set_raw_views(scale * RAW_TWINS);
+            // Their view is the heap's last slot, past the last twin.
+            victory_shader::emit::set_read_marks(crate::reads::on());
         }
         // (The twins lie past the null slot.)
         let views = if twins {
@@ -2113,6 +2127,7 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            unread: Mutex::default(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -2134,6 +2149,10 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // The texture read marks at the last slot, past the last twin.
+        if let Some(slot) = victory_shader::emit::read_marks_slot().filter(|&slot| !sampler && raw != 0 && slot == size - 1) {
+            crate::reads::put_view(h.cpu(slot), count);
+        }
         Some(h)
     }
 
@@ -2664,6 +2683,87 @@ impl HostHeap {
         self.unmake(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// The slots of this heap that show host texture `texture` (its raw
+    /// pointer), a copy of the placed texture at `start`, become null, so
+    /// that the copy can be let go (`crate::resource::let_go_idle`,
+    /// `VICTORY_EVICT_UNREAD`): a slot keeps what it views, and one the
+    /// title never rewrites kept its texture until its memory was unmapped
+    /// (while driving the copies grew to 5.8 GB, the card 400 MB over its
+    /// budget). None, and nothing changed, if a draw read one of them
+    /// through a table within [`TABLED_FRAMES`] frames, or the card's marks
+    /// do not say that no shader picked one by index within
+    /// `crate::reads::frames` ([`crate::reads::read_within`]). The others
+    /// leave the queue of textures picked by index and wait in
+    /// [`HostHeap::unread`]: one a shader reads after all is queued again
+    /// ([`HostHeap::read_again`]; it reads null meanwhile); one a draw
+    /// reads through a table is made at once ([`HostHeap::mirror`]). What
+    /// the slots held is retired, not dropped: lists sent may still read it.
+    /// Returns how many slots were made null.
+    pub(crate) fn let_go_slots(&self, start: u64, texture: usize, frame: u64) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let shows = |slot: u32| self.kept_raw.get(slot as usize).is_some_and(|k| k.load(Relaxed) == texture);
+        let slots = self.placed.lock().unwrap_or_else(|e| e.into_inner()).slots_at(start);
+        let slots: Vec<u32> = slots.into_iter().filter(|&slot| shows(slot)).collect();
+        if slots.iter().any(|&slot| {
+            tabled_within(self.tabled_stamp(slot), frame, TABLED_FRAMES) || crate::reads::read_within(slot, frame)
+        }) {
+            return None;
+        }
+        let mut gone = Vec::new();
+        for slot in slots {
+            let _made = self.made.lock(slot);
+            if shows(slot) {
+                self.unmake(slot);
+                if !shows(slot) {
+                    gone.push(slot);
+                }
+            }
+        }
+        if !gone.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &gone {
+                textures.take_out(slot);
+            }
+            drop(textures);
+            let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+            unread.extend(gone.iter().map(|&slot| (slot, frame)));
+        }
+        Some(gone.len() as u32)
+    }
+
+    /// The slots [`HostHeap::let_go_slots`] made null that the card's marks
+    /// show read since ([`crate::reads::read_since`]) are queued again, due
+    /// now: the texture pass makes them again. Those made again otherwise (a
+    /// draw read one through a table, the title wrote one) are forgotten.
+    /// Returns how many were queued.
+    pub(crate) fn read_again(&self, frame: u64) -> u32 {
+        let again: Vec<u32> = {
+            let mut unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
+            if unread.is_empty() {
+                return 0;
+            }
+            let mut again = Vec::new();
+            unread.retain(|&slot, &mut since| {
+                if self.made.get(slot).is_some_and(|key| key != 0) {
+                    return false;
+                }
+                let read = crate::reads::read_since(slot, since);
+                if read {
+                    again.push(slot);
+                }
+                !read
+            });
+            again
+        };
+        if !again.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            for &slot in &again {
+                textures.changed(slot, frame, frame);
+            }
+        }
+        again.len() as u32
     }
 
     /// Whether host slot `index` shows the placed texture the title's record
@@ -5956,6 +6056,18 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot read through a table lately keeps its texture under pressure;
+    /// one never read through a table, or long ago, does not.
+    #[test]
+    fn slots_read_through_tables_lately_are_not_let_go() {
+        let frame = 1000;
+        let stamp = |at: u64, read: bool| ((at as u32).wrapping_add(1) & !TABLED_READ) | if read { TABLED_READ } else { 0 };
+        assert!(!tabled_within(0, frame, TABLED_FRAMES));
+        assert!(tabled_within(stamp(frame, true), frame, TABLED_FRAMES));
+        assert!(tabled_within(stamp(frame - TABLED_FRAMES, false), frame, TABLED_FRAMES));
+        assert!(!tabled_within(stamp(frame - TABLED_FRAMES - 1, true), frame, TABLED_FRAMES));
+    }
 
     /// Raw views (constant buffers are made raw too) start on 16 bytes of
     /// their host copy, other views on their element: the host refuses a

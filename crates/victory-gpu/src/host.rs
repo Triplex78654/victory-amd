@@ -11242,6 +11242,18 @@ impl Meter {
                     crate::resource::REDUCED_COUNTS[1].load(Ordering::Relaxed),
                     crate::resource::REDUCED_COUNTS[2].load(Ordering::Relaxed)
                 );
+                {
+                    let [slots, copies, bytes, again, again_bytes, read] =
+                        [0, 1, 2, 3, 4, 5].map(|i| crate::resource::SLOTTED[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures kept by slots alone that shaders did not read let go over the keep line (VICTORY_EVICT_UNREAD_FRAMES={}), since the start: \
+                         {slots} slots made null, {read} of them read again by shaders and queued again, \
+                         {copies} host copies let go ({} MB), {again} of them made again ({} MB)",
+                        crate::resource::evict_unread().map_or_else(|| "off".to_string(), |frames| frames.to_string()),
+                        bytes >> 20,
+                        again_bytes >> 20
+                    );
+                }
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!("{line}");
@@ -11714,6 +11726,8 @@ impl Host {
                 }
                 None => false,
             };
+            // The frame for the texture read marks of the lists after this one.
+            crate::reads::record(list);
             let gpu_slot = crate::phase2_prof::gpu_stamp_present(&self.device, &self.queue, list);
             copy.close();
             let flown = match slot {
