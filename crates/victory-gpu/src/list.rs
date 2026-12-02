@@ -411,11 +411,18 @@ fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) 
     } else {
         idle_most()
     };
+    use crate::phase2_prof::{c, inc};
     for (i, host) in lists.enumerate() {
-        if !ran.contains(&i)
-            || host.should_retire()
-            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= limit
-        {
+        if !ran.contains(&i) {
+            inc(c::IDLE_DROP_NOT_RAN);
+            continue;
+        }
+        if host.should_retire() {
+            inc(c::IDLE_DROP_RETIRE);
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= limit {
+            inc(c::IDLE_DROP_FULL);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -426,6 +433,9 @@ fn keep_idle(lists: impl Iterator<Item = crate::host::HostList>, ran: &[usize]) 
         if idle.lists.len() < limit && idle.bytes + bytes <= IDLE_BYTES {
             idle.lists.push(Idle(host, bytes));
             idle.bytes += bytes;
+            inc(c::IDLE_KEPT);
+        } else {
+            inc(c::IDLE_DROP_BYTES);
         }
     }
     let window = trim_ms();

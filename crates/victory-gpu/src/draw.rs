@@ -4597,6 +4597,7 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            crate::phase2_prof::note_fresh_table(key, recording);
             let mut copy_batch = crate::descriptor::host::CopyBatch::new();
             let port_cbv_on = crate::port_cbv::on();
             // The whole range: a shader may index past the entries its

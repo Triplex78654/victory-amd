@@ -259,8 +259,20 @@ pub(crate) mod c {
     pub(crate) const DEF_STEPS_TAKEN_SKIP: usize = 89;
     pub(crate) const WATCH_ALONE_ASKED: usize = 90;
     pub(crate) const WATCH_ALONE_EMPTY: usize = 91;
+    // Tables made afresh that another recording made too ([`super::note_fresh_table`])
+    pub(crate) const TBL_MISS_SAME_FRAME: usize = 92;
+    pub(crate) const TBL_MISS_LAST_FRAME: usize = 93;
+    // The same, by contents alone (any address)
+    pub(crate) const TBL_MISS_SAME_FRAME_ANY: usize = 94;
+    pub(crate) const TBL_MISS_LAST_FRAME_ANY: usize = 95;
+    // Host lists that have run (`list::keep_idle`): kept, or dropped and why
+    pub(crate) const IDLE_KEPT: usize = 96;
+    pub(crate) const IDLE_DROP_NOT_RAN: usize = 97;
+    pub(crate) const IDLE_DROP_RETIRE: usize = 98;
+    pub(crate) const IDLE_DROP_FULL: usize = 99;
+    pub(crate) const IDLE_DROP_BYTES: usize = 100;
 
-    pub(crate) const COUNT: usize = 92;
+    pub(crate) const COUNT: usize = 101;
 }
 
 pub(crate) mod lock {
@@ -573,6 +585,37 @@ impl Snapshot {
 }
 
 /// Emits multi-line structured Phase 2 breakdown aligned to `trace_present()`.
+/// A descriptor table made afresh by recording `recording` (draw.rs miss of
+/// `fresh_tables`): counted when another recording made the same table
+/// (address, slots, contents) this frame or the one before, the bound of
+/// what a cache shared between lists could save.
+pub(crate) fn note_fresh_table(key: (u64, u32, u64), recording: u64) {
+    if !on() {
+        return;
+    }
+    static SEEN: Mutex<Option<std::collections::HashMap<(u64, u32, u64), (u64, u64)>>> = Mutex::new(None);
+    let frame = crate::frame::current();
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() > 1 << 20 {
+        seen.retain(|_, (f, _)| *f + 1 >= frame);
+    }
+    if let Some((f, r)) = seen.insert(key, (frame, recording))
+        && r != recording
+        && f + 1 >= frame
+    {
+        inc(if f == frame { c::TBL_MISS_SAME_FRAME } else { c::TBL_MISS_LAST_FRAME });
+    }
+    // By contents alone: what a cache keyed without the table's address would find.
+    let any = (0, key.1, key.2);
+    if let Some((f, r)) = seen.insert(any, (frame, recording))
+        && r != recording
+        && f + 1 >= frame
+    {
+        inc(if f == frame { c::TBL_MISS_SAME_FRAME_ANY } else { c::TBL_MISS_LAST_FRAME_ANY });
+    }
+}
+
 pub(crate) fn emit_breakdown(presented_total: u64) {
     if !on() {
         return;
@@ -928,7 +971,7 @@ pub(crate) fn emit_breakdown(presented_total: u64) {
     let vt_pct = if vt_h + vt_m > 0.0 { vt_h * 100.0 / (vt_h + vt_m) } else { 0.0 };
     tracing::info!(
         target: "phase2_prof",
-        "PHASE2_COPIES_WASTE: upd/f[c={:.0} zero={:.0}({:.0}%) mb={:.1}] cmap/f[c={:.0} fb={:.0} mb={:.1}] badd/f[c={:.0} last={:.0} ahead={:.0} push={:.0}] | views_tls[hit={:.0}({:.1}%) miss={:.0} stale={:.0}] sweep[set={:.0} noop={:.0} recomp={:.0}] prel[c={:.0} empty={:.0} rec={:.0}] def_steps[tot={:.0} skip={:.0}] watch_alone[ask={:.0} empty={:.0}]",
+        "PHASE2_COPIES_WASTE: upd/f[c={:.0} zero={:.0}({:.0}%) mb={:.1}] cmap/f[c={:.0} fb={:.0} mb={:.1}] badd/f[c={:.0} last={:.0} ahead={:.0} push={:.0}] | views_tls[hit={:.0}({:.1}%) miss={:.0} stale={:.0}] sweep[set={:.0} noop={:.0} recomp={:.0}] prel[c={:.0} empty={:.0} rec={:.0}] def_steps[tot={:.0} skip={:.0}] watch_alone[ask={:.0} empty={:.0}] tbl_miss_elsewhere[frame={:.0} last={:.0} any_addr_frame={:.0} any_addr_last={:.0}] idle_lists[kept={:.1} not_ran={:.1} retire={:.1} full={:.1} bytes={:.1}]",
         upd_c,
         upd_z,
         upd_z_pct,
@@ -954,6 +997,15 @@ pub(crate) fn emit_breakdown(presented_total: u64) {
         cntf(c::DEF_STEPS_TAKEN_SKIP),
         cntf(c::WATCH_ALONE_ASKED),
         cntf(c::WATCH_ALONE_EMPTY),
+        cntf(c::TBL_MISS_SAME_FRAME),
+        cntf(c::TBL_MISS_LAST_FRAME),
+        cntf(c::TBL_MISS_SAME_FRAME_ANY),
+        cntf(c::TBL_MISS_LAST_FRAME_ANY),
+        cntf(c::IDLE_KEPT),
+        cntf(c::IDLE_DROP_NOT_RAN),
+        cntf(c::IDLE_DROP_RETIRE),
+        cntf(c::IDLE_DROP_FULL),
+        cntf(c::IDLE_DROP_BYTES),
     );
 }
 
