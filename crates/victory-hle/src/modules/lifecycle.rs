@@ -483,8 +483,24 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    write_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// A profile-guided build (`RUSTFLAGS=--cfg victory_pgo -Cprofile-generate=..`)
+/// writes its counts here: `TerminateProcess` skips the runtime's exit hook.
+#[allow(unexpected_cfgs)]
+fn write_profile() {
+    #[cfg(victory_pgo)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the profiler runtime linked by `-Cprofile-generate`.
+        let written = unsafe { __llvm_profile_write_file() };
+        tracing::info!(written, "profile counts written");
+    }
 }
 
 pub(crate) fn module() -> HleModule {
