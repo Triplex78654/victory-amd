@@ -26,9 +26,11 @@ mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
+pub mod engine;
 pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;
+pub mod patch;
 pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]

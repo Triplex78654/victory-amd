@@ -381,6 +381,14 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    // The engine's own quality settings (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL,
+    // VICTORY_LOW_SHADOWS, ...; each off unless asked): fewer draws for the CPU.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::engine::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
