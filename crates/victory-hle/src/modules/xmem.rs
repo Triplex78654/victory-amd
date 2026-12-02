@@ -1528,37 +1528,76 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
-    let Some(pages) = pages else {
-        return address;
-    };
-    let slices: Vec<Option<Slice>> = {
+    let slices: Option<Vec<Option<Slice>>> = pages.as_ref().map(|pages| {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+    });
+    // Every run asked for is the view already there (same section, same
+    // pages, same length): nothing to unmap or map, as `change` does for
+    // copies of mappings. Mapping it again would make it read-write and
+    // drop the write guards on it, through two calls that queue for the
+    // kernel's address-space lock. `VICTORY_MAP_SAME=0`: mapped again.
+    if map_same_skip()
+        && let Some(slices) = &slices
+        && n > 0
+        && view_runs(slices).is_some_and(|runs| {
+            runs.iter().all(|&(i, run)| {
+                let want = slices[i].as_ref().expect("runs only cover known pages");
+                matches!(physical.views.get(&(base + i * PAGE)), Some((len, have))
+                    if *len == run * PAGE && Arc::ptr_eq(&have.section, &want.section) && have.index == want.index)
+            })
+        })
+    {
+        MAP_SAME.fetch_add(n as u64, Ordering::Relaxed);
+        return address;
+    }
+    let _changing = victory_gpu::title_memory_remapping();
+    unmap(&mut physical, base, n * PAGE);
+    let (Some(pages), Some(slices)) = (pages, slices) else {
+        return address;
     };
-    let mut i = 0;
-    while i < n {
-        let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+    let Some(runs) = view_runs(&slices) else {
+        let unknown = slices.iter().position(Option::is_none).unwrap_or(0);
+        tracing::warn!(page = pages[unknown], "XMemMapPhysicalPages: unknown page");
+        // The known runs before the unknown page are mapped, as before.
+        for (i, run) in known_runs(&slices) {
+            if !map(&mut physical, base + i * PAGE, run * PAGE, slices[i].clone().expect("known")) {
+                break;
+            }
+        }
+        return std::ptr::null_mut();
+    };
+    for (i, run) in runs {
+        if !map(&mut physical, base + i * PAGE, run * PAGE, slices[i].clone().expect("runs only cover known pages")) {
             return std::ptr::null_mut();
-        };
-        // One view per run of consecutive slices of one section.
+        }
+    }
+    address
+}
+
+/// The runs of consecutive slices of one section in `slices` (start, pages),
+/// one view each; `None` if a page is unknown.
+fn view_runs(slices: &[Option<Slice>]) -> Option<Vec<(usize, usize)>> {
+    let known = known_runs(slices);
+    (known.iter().map(|&(_, run)| run).sum::<usize>() == slices.len()).then_some(known)
+}
+
+/// [`view_runs`] up to the first unknown page.
+fn known_runs(slices: &[Option<Slice>]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(Some(first)) = slices.get(i) {
         let run = 1 + slices[i + 1..]
             .iter()
             .zip(1..)
             .take_while(|&(slice, k)| {
-                slice.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
+                slice.as_ref().is_some_and(|s| Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k)
             })
             .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
-            return std::ptr::null_mut();
-        }
+        out.push((i, run));
         i += run;
     }
-    address
+    out
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -2648,6 +2687,58 @@ mod tests {
         assert!(reader.join().expect("the reader never faulted") > 0);
         assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    /// The same pages asked for at the same address are passed over (when
+    /// `VICTORY_MAP_SAME` is on) and keep their bytes; a call that changes
+    /// one of them is done in full.
+    #[test]
+    fn mapping_the_same_pages_again_is_passed_over() {
+        use std::sync::atomic::Ordering;
+        let mut pages = [0usize; 4];
+        let mut n = 4;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let at = |k: usize| (a as usize + k * PAGE) as *mut u64;
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        for k in 0..3 {
+            // SAFETY: mapped read-write.
+            unsafe { at(k).write(10 + k as u64) };
+        }
+        let before = MAP_SAME.load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) >= before + 3);
+        }
+        for k in 0..3 {
+            // SAFETY: still mapped read-write.
+            assert_eq!(unsafe { at(k).read() }, 10 + k as u64);
+        }
+        // The last page changes: the call maps it, the others still show theirs.
+        let other = [pages[0], pages[1], pages[3]];
+        assert_eq!(XMemMapPhysicalPages(a, 3, other.as_ptr()), a);
+        // SAFETY: mapped read-write.
+        unsafe {
+            assert_eq!(at(0).read(), 10);
+            assert_eq!(at(1).read(), 11);
+            at(2).write(99);
+        }
+        // Page 2 back where it was, by itself as the title maps: its old bytes.
+        let third = at(2).cast::<c_void>();
+        assert_eq!(XMemMapPhysicalPages(third, 1, pages[2..].as_ptr()), third);
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { at(2).read() }, 12);
+        // The same single page again: passed over, still there.
+        let before = MAP_SAME.load(Ordering::Relaxed);
+        assert_eq!(XMemMapPhysicalPages(third, 1, pages[2..].as_ptr()), third);
+        if map_same_skip() {
+            assert!(MAP_SAME.load(Ordering::Relaxed) > before);
+        }
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { at(2).read() }, 12);
+        assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
     /// A title thread that reads and writes a page of a view while other
