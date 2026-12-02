@@ -808,9 +808,9 @@ fn schedule_sweep_async() {
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                let Some((lock, cv)) = WAKE.get() else {
-                    return;
-                };
+                // Wait, not get: this thread can start before get_or_init has stored
+                // WAKE, and returning then left nothing to sweep or bury for good.
+                let (lock, cv) = WAKE.wait();
                 loop {
                     let mut due = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*due {
@@ -1076,9 +1076,9 @@ fn bury(finished: u64) {
                 };
                 // SAFETY: sets only this background worker's priority.
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
-                let Some((lock, cv)) = WAKE.get() else {
-                    return;
-                };
+                // Wait, not get: this thread can start before get_or_init has stored
+                // WAKE, and returning then left nothing to sweep or bury for good.
+                let (lock, cv) = WAKE.wait();
                 let mut done_up_to = 0u64;
                 loop {
                     let target = {
