@@ -4630,7 +4630,10 @@ fn buffer_srv(
                 }
                 shadow.gpu(shadow.span().0) + first * 4
             };
-            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0
+                && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by))
+                && !typed_twin(&host.device, &shadow.buffer, twin, first, count, by, false)
+            {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4640,6 +4643,67 @@ fn buffer_srv(
     }
     Some(Some(shadow.buffer.clone()))
 }
+
+/// Whether a raw twin that cannot begin where its view does is made a typed
+/// 32-bit view there instead of left null (`VICTORY_TYPED_TWIN=0`: null, as
+/// before). A raw view must begin on 16 bytes and [`move_raw`] moves one on
+/// only where the CPU handle points at the card's descriptor; on an RX 6750 XT
+/// (RDNA 2) it points at the driver's own record (pointers), so every such
+/// view was null: 800-1,460 a frame in a street, props and plants of a middle
+/// distance gone. A typed view may begin on any element.
+fn typed_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TYPED_TWIN").is_none_or(|v| v != "0"))
+}
+
+/// Makes `twin` a typed `R32_UINT` view (SRV, or UAV if `uav`) of `buffer`
+/// from dword `first` plus `by` bytes, `count` dwords from `first`, for a
+/// shader that reads it raw: AMD's untyped dword loads take the address and
+/// offset alone. False: not made (off, or `by` not on a dword).
+fn typed_twin(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+    first: u64,
+    count: u32,
+    by: u32,
+    uav: bool,
+) -> bool {
+    let skip = by / 4;
+    if !typed_twins() || by % 4 != 0 || skip >= count {
+        return false;
+    }
+    let (first, count) = (first + u64::from(skip), count - skip);
+    // SAFETY: a live buffer and a slot of our heap; the range lies inside the
+    // raw window the caller made.
+    unsafe {
+        if uav {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: count, ..Default::default() },
+                },
+            };
+            device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+        } else {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: count, ..Default::default() },
+                },
+            };
+            device.CreateShaderResourceView(buffer, Some(&desc), twin);
+        }
+    }
+    TYPED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// Twins made typed by [`typed_twin`] since start.
+pub(crate) static TYPED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// An unordered access view of title buffer memory at `address` (`len`
 /// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
@@ -4755,7 +4819,10 @@ fn buffer_uav(
                 }
                 shadow.gpu(shadow.span().0) + first * 4
             };
-            if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0
+                && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by))
+                && !typed_twin(&host.device, &shadow.buffer, twin, first, count, by, true)
+            {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6318,6 +6385,24 @@ mod tests {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
+    /// A raw twin that cannot begin where its view does is made typed from
+    /// there, on a dword only, and never past its end.
+    #[test]
+    fn a_twin_off_16_bytes_is_made_typed_on_a_dword() {
+        let (Some(host), Some(at)) = (host(), staged(false, 1)) else {
+            return; // no host GPU here
+        };
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        let made = TYPED_TWINS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(typed_twin(&host.device, &buffer, at, 8, 100, 8, false), "SRV on a dword");
+        assert!(typed_twin(&host.device, &buffer, at, 8, 100, 4, true), "UAV on a dword");
+        assert!(!typed_twin(&host.device, &buffer, at, 8, 100, 2, false), "not on a dword");
+        assert!(!typed_twin(&host.device, &buffer, at, 8, 2, 8, false), "nothing left");
+        assert!(TYPED_TWINS.load(std::sync::atomic::Ordering::Relaxed) >= made + 2);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
     /// A raw view moved on by some dwords says so in its descriptor, on a
     /// card whose descriptors are what we take them for; on another nothing
     /// is changed.
@@ -6351,6 +6436,8 @@ mod tests {
             bytes
         };
         let before = words();
+        let w: Vec<String> = before.chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+        println!("raw view of {start:#x}, 400 bytes, on this card: {}", w.join(" "));
         assert!(!move_raw(at, start + 16, 400, 8), "another address");
         assert!(!move_raw(at, start, 404, 8), "another size");
         assert!(!move_raw(at, start, 400, 400), "nothing left");
