@@ -7,7 +7,8 @@
 //! output buffer). Activation hands back a status block whose second word is
 //! the ticket of the last completed command and whose fourth is its result;
 //! the title checks it one block later and treats a late command as an
-//! overrun. Commands complete when submitted here.
+//! overrun. A thread of the connection's own runs the commands in their
+//! order, as the console's coprocessor runs beside the title ([`async_on`]).
 //!
 //! Convolution runs on the host with the console's partitioned
 //! frequency-domain impulse responses (see [`super::dsp_convolve`]), so
@@ -16,8 +17,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::dsp_convolve::Convolver;
 
@@ -39,6 +42,68 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 pub struct Dsp {
     max_streams: u32,
     active: Mutex<u32>,
+    shared: Arc<Shared>,
+    /// The thread that runs the commands ([`async_on`]).
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What the title's calls and the connection's thread share.
+#[derive(Default)]
+struct Shared {
+    jobs: Mutex<Jobs>,
+    /// A job was queued, or the connection ends.
+    wake: Condvar,
+    /// A job was done.
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct Jobs {
+    pending: VecDeque<Job>,
+    /// The stream (its address) whose job runs now; 0: none.
+    running: usize,
+    stop: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Job {
+    stream: usize,
+    command: Command,
+    ticket: u32,
+}
+
+// SAFETY: the command's buffers stay the title's until the ticket completes,
+// as on the console; the stream lives until its jobs are done (`XDspDeactivate`).
+unsafe impl Send for Job {}
+
+/// Whether commands run on a thread of the connection's own
+/// (`VICTORY_DSP_ASYNC=0`: on the title's thread when submitted, as before).
+/// On the hottest title thread of a street scene they took ~13% of its time.
+fn async_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_ASYNC").is_none_or(|v| v != "0"))
+}
+
+fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Jobs> {
+    shared.jobs.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs the jobs in their order until the connection ends.
+fn work(shared: &Shared) {
+    let mut jobs = lock(shared);
+    loop {
+        while jobs.pending.is_empty() && !jobs.stop {
+            jobs = shared.wake.wait(jobs).unwrap_or_else(|e| e.into_inner());
+        }
+        let Some(job) = jobs.pending.pop_front() else { return };
+        jobs.running = job.stream;
+        drop(jobs);
+        // SAFETY: `XDspDeactivate` waits for the stream's jobs before freeing it.
+        complete(unsafe { &*(job.stream as *const Stream) }, &job.command, job.ticket);
+        jobs = lock(shared);
+        jobs.running = 0;
+        shared.done.notify_all();
+    }
 }
 
 /// What activation describes.
@@ -65,14 +130,17 @@ pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
-    status: Box<Status>,
-    /// `None` for the FFT/IFFT transforms, which we do not compute.
-    convolver: Option<Convolver>,
+    /// Ours (from a `Box`), freed by `XDspDeactivate`; the title reads it.
+    status: *mut Status,
+    /// `None` for the FFT/IFFT transforms, which we do not compute. Only
+    /// the thread that runs the stream's commands locks it.
+    convolver: Mutex<Option<Convolver>>,
     deinterleaved: bool,
 }
 
 /// One block of work.
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Command {
     gains: [f32; 2],
     input: *const f32,
@@ -106,9 +174,19 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
         max_channels,
         "audio DSP connected"
     );
+    let shared = Arc::new(Shared::default());
+    let worker = async_on().then(|| {
+        let shared = shared.clone();
+        std::thread::Builder::new()
+            .name("victory-dsp".into())
+            .spawn(move || work(&shared))
+            .expect("the audio DSP's thread starts")
+    });
     let dsp = Box::new(Dsp {
         max_streams,
         active: Mutex::new(0),
+        shared,
+        worker,
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
@@ -121,7 +199,12 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     }
     // SAFETY: made by `XDspConnectWithMaximumStreamLimit`; disconnected
     // once, after its streams.
-    drop(unsafe { Box::from_raw(dsp) });
+    let mut dsp = unsafe { Box::from_raw(dsp) };
+    lock(&dsp.shared).stop = true;
+    dsp.shared.wake.notify_all();
+    if let Some(worker) = dsp.worker.take() {
+        let _ = worker.join();
+    }
     S_OK
 }
 
@@ -211,18 +294,18 @@ pub extern "system" fn XDspActivate(
         dsp,
         frames: desc.frames,
         channels: desc.channels,
-        status: Box::new(Status {
+        status: Box::into_raw(Box::new(Status {
             submitted: 0,
             completed: 0,
             reserved: 0,
             result: S_OK,
-        }),
-        convolver,
+        })),
+        convolver: Mutex::new(convolver),
         deinterleaved: options & DEINTERLEAVED != 0,
     });
     // SAFETY: checked non-null.
     unsafe {
-        status.write(&*new.status);
+        status.write(new.status);
         stream.write(Box::into_raw(new));
     }
     S_OK
@@ -236,12 +319,22 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
+    // The connection's thread may still have the stream's commands to run.
+    let address = &raw const *stream as usize;
+    let mut jobs = lock(&dsp.shared);
+    while jobs.running == address || jobs.pending.iter().any(|j| j.stream == address) {
+        jobs = dsp.shared.done.wait(jobs).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(jobs);
+    // SAFETY: made by `XDspActivate` with `Box::into_raw`; no job uses it now.
+    drop(unsafe { Box::from_raw(stream.status) });
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
     S_OK
 }
 
-/// Completes the command at once. Convolution writes wet output; the FFT
-/// and IFFT transforms still return silence.
+/// Queues the command to the connection's thread, or runs it at once
+/// ([`async_on`]). Convolution writes wet output; the FFT and IFFT
+/// transforms still return silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -251,11 +344,41 @@ pub extern "system" fn XDspSubmitCommand(
         return E_INVALIDARG;
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    let (stream, command) = unsafe { (&*stream, command.read_unaligned()) };
+    // SAFETY: the stream's status block; only the submitting title thread
+    // writes `submitted`.
+    let next = unsafe {
+        let submitted = &raw mut (*stream.status).submitted;
+        let next = submitted.read_volatile().wrapping_add(1);
+        submitted.write_volatile(next);
+        next
+    };
+    if !ticket.is_null() {
+        // SAFETY: optional out parameter.
+        unsafe { ticket.write(next) };
+    }
+    // SAFETY: the connection outlives its streams.
+    let dsp = unsafe { &*stream.dsp };
+    if dsp.worker.is_some() {
+        lock(&dsp.shared).pending.push_back(Job {
+            stream: &raw const *stream as usize,
+            command,
+            ticket: next,
+        });
+        dsp.shared.wake.notify_one();
+    } else {
+        complete(stream, &command, next);
+    }
+    S_OK
+}
+
+/// Runs one command and marks its ticket completed.
+fn complete(stream: &Stream, command: &Command, ticket: u32) {
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
         let mut written = false;
-        if let Some(convolver) = &mut stream.convolver
+        let mut convolver = stream.convolver.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(convolver) = convolver.as_mut()
             && !command.input.is_null()
         {
             // SAFETY: the title's input and output buffers hold one block.
@@ -286,19 +409,13 @@ pub extern "system" fn XDspSubmitCommand(
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
     }
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
+    // The output is written before the title can see the ticket completed.
+    fence(Ordering::Release);
     // SAFETY: the status block is read by title code on other threads.
     unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
+        (&raw mut (*stream.status).result).write_volatile(S_OK);
+        (&raw mut (*stream.status).completed).write_volatile(ticket);
     }
-    if !ticket.is_null() {
-        // SAFETY: optional out parameter.
-        unsafe { ticket.write(next) };
-    }
-    S_OK
 }
 
 pub(crate) fn module() -> HleModule {
@@ -318,6 +435,14 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Until the stream's thread has completed `ticket`.
+    fn settle(status: *const Status, ticket: u32) {
+        // SAFETY: a live stream's status block.
+        while unsafe { (&raw const (*status).completed).read_volatile() } != ticket {
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
@@ -356,6 +481,7 @@ mod tests {
         };
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        settle(status, ticket);
         // SAFETY: the stream's status block.
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
         assert_eq!((completed, result), (ticket, S_OK));
@@ -427,6 +553,7 @@ mod tests {
         };
         let mut ticket = 0;
         assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        settle(status, ticket);
         assert_eq!(ticket, 1);
         // SAFETY: the stream's status block.
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
