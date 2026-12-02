@@ -990,12 +990,14 @@ pub(crate) fn flush_retired_tls() {
 /// [`retire`] for a resource, batched per thread to avoid taking the `RETIRED`
 /// shard lock and querying submission state on every dynamic descriptor slot.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let flush = RETIRE_TLS.with(|tls| {
+    let (flush, held) = RETIRE_TLS.with(|tls| {
         let mut buf = tls.borrow_mut();
         buf.push(object);
-        buf.len() >= RETIRE_TLS_BATCH
+        (buf.len() >= RETIRE_TLS_BATCH, buf.len())
     });
-    if flush || emergency_pressure() {
+    // The pressure is asked every 16th object, not at each: asking reads the
+    // clock twice, 3 % of descriptor table time in indirect draws (WPR).
+    if flush || (held % 16 == 0 && emergency_pressure()) {
         flush_retired_tls();
     }
 }
