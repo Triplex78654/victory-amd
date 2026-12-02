@@ -4702,7 +4702,7 @@ fn typed_twin(
     true
 }
 
-/// Twins made typed by [`typed_twin`] since start.
+/// Twins made typed by [`typed_twin`] since the last frame line.
 pub(crate) static TYPED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// An unordered access view of title buffer memory at `address` (`len`

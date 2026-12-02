@@ -5839,6 +5839,14 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
+/// Changes to [`BUFFERS`] since the last call (each forgets every thread's
+/// [`FOUND`]): for the frame line.
+pub(crate) fn buffer_changes() -> u64 {
+    static SEEN: AtomicU64 = AtomicU64::new(1);
+    let now = BUFFERS_CHANGED.load(Ordering::Relaxed);
+    now - SEEN.swap(now, Ordering::Relaxed)
+}
+
 /// Answers a thread remembers.
 const FOUND_MOST: usize = 1024;
 
