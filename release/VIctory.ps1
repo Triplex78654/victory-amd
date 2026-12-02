@@ -56,7 +56,7 @@ function Get-Hardware {
 # ---------- settings ----------
 $Defaults = [ordered]@{
     GameDir = ''; Quality = 'Auto'; Resolution = 'Auto'; Console = 'Auto'; FrameRate = 'Locked 30'; RayTracing = 'Off'
-    Window = 'Borderless'; Overlay = 'Off'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Off'; Precompile = 'On'; Ultrawide = 'Off'; SkipIntro = 'Off'; Extra = ''
+    Window = 'Borderless'; Overlay = 'Off'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Off'; Precompile = 'On'; Ultrawide = 'Off'; SkipIntro = 'Off'; Detail = 'Stock'; Extra = ''
 }
 function Load-Settings {
     $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
@@ -236,6 +236,12 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     }   # F3 still shows it
     # Opt-in startup video skipping, using the runtime's existing Bink fast-forward support.
     $e.VICTORY_SKIP_INTRO = if ($s.SkipIntro -eq 'On') { 1 } else { 0 }
+    # Detail distance: the engine's own LOD distance and small-object cull (patched in the title, checked byte for byte).
+    # Each draw costs the CPU ~12 us here, so fewer objects far away is more fps.
+    switch ($s.Detail -replace ' \(.*$', '') {
+        'Reduced' { $e.VICTORY_LOD_SCALE = 0.35; $e.VICTORY_SMALL_CULL = 2.5; $res = "$res, reduced detail distance" }
+        'Low'     { $e.VICTORY_LOD_SCALE = 0.25; $e.VICTORY_SMALL_CULL = 3.5; $res = "$res, low detail distance" }
+    }
     # Advanced switches: KEY=value pairs separated by ';' (values may contain spaces).
     foreach ($kv in ($s.Extra -split ';')) { if ($kv.Trim() -match '^((?:VICTORY|MIMALLOC)_\w+)=(.*)$') { $e[$Matches[1]] = $Matches[2].Trim() } }
     [pscustomobject]@{ Env = $e; Console = $console; Summary = "$q quality, $res, $($s.FrameRate)" }
@@ -466,6 +472,7 @@ $help = @{
     FrameGen    = "Needs the Upscaler on. Doubles the frames you see, not the game speed.`nBelow about 25 real fps it smears moving objects."
     Performance = "Uses less video memory and RAM: textures at most 512 px, smaller spare buffers.`n`nOn Series X it also turns OFF FSR and frame generation (the PC FSR there only runs as FSR to 4K, which needs the memory). Upscaler, Upscale quality and Frame generation then do nothing.`n`nLeave it off on 16 GB cards and PCs with 32 GB of RAM."
     Ultrawide   = "Off by default (the mod can break the pause map). On: on a monitor wider than 16:9 (21:9, 32:9) the game runs at the monitor's size with the right FOV and HUD (the free VI-Ultrawide mod, downloaded once).`nWith FSR and frame generation there: Series X profile. On Series S the game's own upscaler runs.`nOff: the profile's own size, shown with bars."
+    Detail      = "How far the game keeps full detail and how small a far object can be before it is left out.`nReduced / Low: fewer objects to draw, so more fps where it is busy (each object costs the CPU). Far scenery looks simpler.`nStock: as the console."
     Precompile  = "Before every start, compiles the shaders earlier sessions met, so play does not stutter.`nAbout a second when nothing changed; several minutes after an update or a driver update."
 }
 function Add-Row($label, $key, $items) {
@@ -495,6 +502,7 @@ Add-Row 'Ultrawide' 'Ultrawide' @('Off', 'On')
 Add-Row 'F3 overlay at start' 'Overlay' @('Off', 'On')
 Add-Row 'Mouse and keyboard' 'Mouse' @('On', 'Off')
 Add-Row 'Performance mode' 'Performance' @('Off', 'On')
+Add-Row 'Detail distance' 'Detail' @('Stock', 'Reduced (more fps)', 'Low (most fps)')
 Add-Row 'Compile shaders first' 'Precompile' @('On', 'Off')
 
 $skipIntro = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Skip intro movie'; Location = "22,$y"; Size = '458,26'; ForeColor = $Text; Checked = ($s.SkipIntro -eq 'On') }
