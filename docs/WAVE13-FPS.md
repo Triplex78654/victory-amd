@@ -7,6 +7,7 @@ Names that no Rust file reads are written **without** the `VICTORY_` prefix, as 
 | Written here | What this branch actually has |
 |---|---|
 | `HEAP_RECHECK` | Switch exists. Default **on** unless the value is `0` (`draw.rs`). |
+| `TEXTURE_DUE_CURSOR` | Switch exists (`descriptor/host.rs`, `due_cursor`). Default **off** unless the value is exactly `1`. On: the queue of textures picked by index keeps a due index, so a pass visits only the slots due at the frame instead of walking every slot it holds; off: the walk, as before. |
 | `PIPELINE_WAIT_MS` | Switch exists. Default **500 ms** per frame (`pipeline/make.rs`). |
 | `SCREEN_WAIT_MS` | Switch exists. Default **10 000 ms** if unset. |
 | `COMPUTE_WAIT_MS` | Switch exists. Default **10 000 ms** if unset. The launcher and preset 4 set **5000**. Do not lower it (character faces). |
