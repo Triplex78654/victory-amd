@@ -1896,14 +1896,13 @@ fn room_now(memory: Option<[u64; 4]>) -> bool {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
+        // used, until the world has settled ([`reserves_kept`]).
         Some([budget, used, ..]) => {
             // While the PC's memory is short, windows of title memory come
             // first: textures stop three points earlier, so the card keeps
             // room for them (`crate::shadow::ram_tight`).
             let percent = if crate::shadow::ram_tight() { room_percent().saturating_sub(3) } else { room_percent() };
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * percent
+            used.saturating_sub(crate::pool::texture_room()) + reserves_kept() < budget / 100 * percent
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1939,6 +1938,62 @@ pub(crate) fn targets_room_kept() -> u64 {
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
     most.saturating_sub(targets)
+}
+
+/// The room kept for card copies of title buffers not made yet
+/// (`crate::shadow::card_room_kept`) and for render targets not made yet
+/// ([`targets_room_kept`]), until the world has settled: none once world
+/// frames have gone `VICTORY_RESERVES_SETTLE` seconds (30; 0: kept for
+/// good, as before) without the two shrinking by more than 64 MiB, that
+/// is without a copy or a target taking its room.
+///
+/// Both are for the burst of the first world frame (run 193). On a 12 GB
+/// card with a 1280x720 world neither came: 660 MB stayed kept for copies
+/// (361 MB made of a limit of 1 GiB) and most of the 1,280 MB for targets,
+/// so textures stopped far under their line: about 1,800 black and 2,400
+/// blurry textures a minute, none with both reserves set to 0 (17.5 fps,
+/// the card at 9.2 GB of 10.4).
+#[cfg(windows)]
+pub(crate) fn reserves_kept() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static QUIET_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // The least the two came to in the world, and since when.
+    static SEEN: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+    if SETTLED.load(Relaxed) {
+        return 0;
+    }
+    let kept = crate::shadow::card_room_kept() + targets_room_kept();
+    let quiet_ms = *QUIET_MS.get_or_init(|| {
+        crate::residency::env_override_u64("VICTORY_RESERVES_SETTLE").unwrap_or(30).saturating_mul(1000)
+    });
+    if quiet_ms == 0 {
+        return kept;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !reserves_settled(&mut seen, crate::host::world_entered(), kept, crate::host::now_ms(), quiet_ms) {
+        return kept;
+    }
+    if !SETTLED.swap(true, Relaxed) {
+        tracing::info!(
+            "the world has settled: the {} MB kept for card copies of title buffers and render targets not made yet go to textures",
+            kept >> 20
+        );
+    }
+    0
+}
+
+/// One look for [`reserves_kept`] at what is kept (`kept` bytes, at `now`
+/// ms): `seen` holds the least it came to in the world and since when;
+/// true once that has held `quiet_ms`.
+#[cfg(any(windows, test))]
+fn reserves_settled(seen: &mut (u64, u64), world: bool, kept: u64, now: u64, quiet_ms: u64) -> bool {
+    const SLACK: u64 = 64 << 20;
+    if !world || kept.saturating_add(SLACK) < seen.0 {
+        *seen = (kept, now);
+        return false;
+    }
+    now.saturating_sub(seen.1) >= quiet_ms
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2277,9 +2332,7 @@ pub(crate) fn let_go_idle() {
     } else {
         match memory {
             Some([budget, used, ..]) if keep => {
-                let used = used.saturating_sub(crate::pool::texture_room())
-                    + crate::shadow::card_room_kept()
-                    + targets_room_kept();
+                let used = used.saturating_sub(crate::pool::texture_room()) + reserves_kept();
                 crate::residency::vram_keep(budget, used)
             }
             _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -4936,6 +4989,22 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn reserves_settle_once_the_world_is_quiet() {
+        const MIB: u64 = 1 << 20;
+        let mut seen = (u64::MAX, 0);
+        // Before the world: never, however long.
+        assert!(!reserves_settled(&mut seen, false, 1900 * MIB, 100_000, 30_000));
+        // The world's first frame, then targets and copies take room.
+        assert!(!reserves_settled(&mut seen, true, 1900 * MIB, 101_000, 30_000));
+        assert!(!reserves_settled(&mut seen, true, 1000 * MIB, 110_000, 30_000));
+        // Small moves and rises do not count as taking room.
+        assert!(!reserves_settled(&mut seen, true, 960 * MIB, 130_000, 30_000));
+        assert!(!reserves_settled(&mut seen, true, 1300 * MIB, 139_000, 30_000));
+        // Thirty seconds after the last shrink.
+        assert!(reserves_settled(&mut seen, true, 1000 * MIB, 140_000, 30_000));
     }
 
     #[cfg(windows)]
