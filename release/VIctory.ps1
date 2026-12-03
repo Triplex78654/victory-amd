@@ -10,7 +10,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $Root = $PSScriptRoot
 $Exe = Join-Path $Root 'victory.exe'
 $Ini = Join-Path $Root 'victory.ini'
-$Repo = 'eikkapine/victory-amd'
+$Repo = 'Triplex78654/victory-amd'
 $GameExeName = 'game_scarlett_master.exe'
 $TitleId = '7952987A'
 $Version = if (Test-Path "$Root\version.txt") { (Get-Content "$Root\version.txt" -Raw).Trim() } else { '' }
