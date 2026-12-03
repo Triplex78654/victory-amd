@@ -906,6 +906,21 @@ pub(crate) fn read_again(frame: u64) -> u32 {
     again
 }
 
+/// [`host::HostHeap::queue_let_go`] in every view heap made.
+#[cfg(windows)]
+pub(crate) fn queue_let_go(start: u64, frame: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(h as *const Heap) };
+        if let Some(Some(host)) = heap.host.get()
+            && !heap.samplers()
+        {
+            host.queue_let_go(start, frame);
+        }
+    }
+}
+
 /// [`host::HostHeap::let_go_slots`] in every view heap made: how many slots
 /// were made null, or `None` if a draw read one through a table lately, or
 /// the card's marks do not say no shader read one lately.

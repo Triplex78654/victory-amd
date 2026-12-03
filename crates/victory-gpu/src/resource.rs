@@ -1272,6 +1272,11 @@ struct Hosted {
     /// How many largest levels its host copy is made without, for want of
     /// room ([`reduce_levels`]; 0: all of them).
     reduced: std::sync::atomic::AtomicU32,
+    /// The frame its unread copy was let go and made again without its
+    /// largest levels ([`evict_shrink`]; 0: not so): it gets them back
+    /// once a shader reads it ([`unshrink`]) or the frames of
+    /// `crate::reads::frames` have passed.
+    shrunk: std::sync::atomic::AtomicU64,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1490,6 +1495,15 @@ pub(crate) fn want_level(this: This, first: u32) {
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
+    }
+    // Made small when let go unread ([`evict_shrink`]): a view made again
+    // is not a read; the levels come back when the marks show one.
+    let shrunk = r.host.shrunk.load(Relaxed);
+    if shrunk != 0 {
+        if crate::frame::current() < shrunk.saturating_add(crate::reads::frames()) {
+            return;
+        }
+        r.host.shrunk.store(0, Relaxed);
     }
     // A copy made without its largest levels for want of room
     // ([`reduce_levels`]) gets them back only once the card has room: until
@@ -2331,6 +2345,29 @@ pub(crate) fn evict_unread() -> Option<u64> {
     (crate::reads::on() && victory_shader::emit::read_marks_slot().is_some()).then(crate::reads::frames)
 }
 
+/// Largest levels left out of a copy let go unread and made again
+/// ([`evict_shrink`]): about a 64th of its bytes.
+const SHRINK_LEVELS: u32 = 3;
+
+/// Whether a texture [`let_go_idle`] lets go because no shader read its
+/// slots is made again at once without its largest levels, its slots
+/// showing that, instead of leaving them null until the marks show them
+/// read (`VICTORY_EVICT_SHRINK=0`: null as before; read again, they showed
+/// black, 5,871 of 30,910 in three minutes of driving: signs, trees, roads).
+pub(crate) fn evict_shrink() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_SHRINK").is_none_or(|v| v != "0"))
+}
+
+/// A shader read a slot showing the texture `this` made small
+/// ([`evict_shrink`]): its next view asks for its largest levels again
+/// ([`want_level`]).
+pub(crate) fn unshrink(this: This) {
+    if !this.is_null() {
+        resource(this).host.shrunk.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Whether a host copy is held by nothing but the `cleared` slots just made
 /// null for it (their references wait to be dropped, or are already): one
 /// holder on the host (`strong`) and `references` to its texture, one of
@@ -2510,6 +2547,8 @@ pub(crate) fn let_go_idle() {
                         && r.host.placed.load(Relaxed)
                         && std::sync::Arc::strong_count(host) == 1
                         && crate::host::long_ago(used, 0, frames)
+                        // (A copy already without its largest levels is small: kept.)
+                        && (!evict_shrink() || r.host.reduced.load(Relaxed) == 0)
                     {
                         slotted.push((at, r.data() as u64, host.texture.as_raw() as usize));
                         slotted_bytes += host.bytes;
@@ -2541,16 +2580,17 @@ pub(crate) fn let_go_idle() {
     drop(all);
     if !slotted.is_empty() {
         let frame = crate::frame::current();
-        let cleared: Vec<(usize, usize, u32)> = slotted
+        let cleared: Vec<(usize, u64, usize, u32)> = slotted
             .into_iter()
             .filter_map(|(at, start, texture)| {
                 let n = crate::descriptor::let_go_slots(start, texture, frame)?;
-                (n > 0).then_some((at, texture, n))
+                (n > 0).then_some((at, start, texture, n))
             })
             .collect();
         crate::host::flush_retired_tls();
         let all = textures();
-        for (at, texture, n) in cleared {
+        let shrink = evict_shrink();
+        for &(at, _, texture, n) in &cleared {
             SLOTTED[0].fetch_add(u64::from(n), Relaxed);
             if !all.contains(&at) {
                 continue;
@@ -2573,6 +2613,13 @@ pub(crate) fn let_go_idle() {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
                     r.host.used.store(0, Relaxed);
+                    if shrink && r.host.reduced.load(Relaxed) == 0 {
+                        // Made again at once without its largest levels:
+                        // blurry rather than black if read before a shader
+                        // asks for it whole (`want_level`, `unshrink`).
+                        r.host.reduced.store(SHRINK_LEVELS, Relaxed);
+                        r.host.shrunk.store(frame.max(1), Relaxed);
+                    }
                     made.take()
                 } else {
                     None
@@ -2591,6 +2638,16 @@ pub(crate) fn let_go_idle() {
                     first = Some(at);
                 }
                 crate::host::retire(host);
+            }
+        }
+        // The slots just made null are made again now, with the table's
+        // lock let go (as above): from the small copy where theirs went,
+        // from the one that stayed otherwise. Null, they read black until
+        // the marks showed them read.
+        drop(all);
+        if shrink {
+            for &(_, start, _, _) in &cleared {
+                crate::descriptor::queue_let_go(start, frame);
             }
         }
     }
@@ -3181,6 +3238,7 @@ fn hand_out_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
             slotted: std::sync::atomic::AtomicBool::new(false),
+            shrunk: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
