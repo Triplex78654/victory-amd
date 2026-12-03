@@ -18,12 +18,21 @@ NVIDIA and Intel GPUs are not supported.
 
 ## Quick start
 
-1. Download the latest zip from [Releases](../../releases) and extract it to a folder on an SSD.
-2. Run `VIctory Launcher.cmd`.
-3. Click `...` next to **Game folder** and pick the folder of your own copy of the game: the one with `game_scarlett_master.exe` and `MicrosoftGame.config` in it.
-4. Click **Warm Shaders** once and let it finish, then click **PLAY**.
+No prebuilt release is currently published. Check [Releases](../../releases); there is no downloadable package until one appears there.
 
-The launcher detects your GPU generation, VRAM, RAM and CPU threads and picks settings to match. Settings are saved to `victory.ini` next to the launcher.
+For a source build on Windows, install the Rust toolchain pinned in `rust-toolchain.toml`, then run:
+
+```powershell
+cargo build --release --locked -p victory
+```
+
+To launch from a source checkout, use the repository script and provide the path to your own executable:
+
+```powershell
+.\scripts\play.ps1 -Exe 'C:\path\to\your_executable.exe' -Build release
+```
+
+A packaged release can use `release\VIctory Launcher.cmd`. It detects your GPU generation, VRAM, RAM and CPU threads and picks settings to match. Settings are saved to `victory.ini` next to the launcher.
 
 ## Launcher options
 
