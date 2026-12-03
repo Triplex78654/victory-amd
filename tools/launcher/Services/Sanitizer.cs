@@ -183,7 +183,7 @@ public sealed class LocalZipReportSink : IReportSink
             {
                 what_happened = Sanitizer.Clean(input.WhatHappened, stats),
                 scene = Sanitizer.Clean(input.Scene, stats),
-                repro = input.Repro
+                repro = Sanitizer.Clean(input.Repro, stats)
             },
             redaction = new
             {
