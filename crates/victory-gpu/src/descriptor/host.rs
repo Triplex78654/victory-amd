@@ -2745,27 +2745,11 @@ impl HostHeap {
                 return 0;
             }
             let mut again = Vec::new();
-            let shrink = crate::resource::evict_shrink();
-            // How long a slot made again from a small copy is watched for a read.
-            let watch = crate::reads::frames().saturating_mul(20);
             unread.retain(|&slot, &mut since| {
-                let read = crate::reads::read_since(slot, since);
-                if let Some(key) = self.made.get(slot).filter(|&key| key != 0) {
-                    // Made again: from the small copy its texture was let go
-                    // for (`resource::evict_shrink`), which gets its largest
-                    // levels back once read, or otherwise.
-                    if !shrink {
-                        return false;
-                    }
-                    if read {
-                        if let Some(texture) = placed_of(key) {
-                            crate::resource::unshrink(texture);
-                        }
-                        again.push(slot);
-                        return false;
-                    }
-                    return frame.saturating_sub(since) < watch;
+                if self.made.get(slot).is_some_and(|key| key != 0) {
+                    return false;
                 }
+                let read = crate::reads::read_since(slot, since);
                 if read {
                     again.push(slot);
                 }
@@ -2780,23 +2764,6 @@ impl HostHeap {
             }
         }
         again.len() as u32
-    }
-
-    /// The slots of the texture whose memory starts at `start` that
-    /// [`HostHeap::let_go_slots`] made null in `frame` are queued, due now:
-    /// the texture pass makes them again (`resource::evict_shrink`).
-    pub(crate) fn queue_let_go(&self, start: u64, frame: u64) {
-        let slots = self.placed.lock().unwrap_or_else(|e| e.into_inner()).slots_at(start);
-        let slots: Vec<u32> = {
-            let unread = self.unread.lock().unwrap_or_else(|e| e.into_inner());
-            slots.into_iter().filter(|slot| unread.get(slot) == Some(&frame)).collect()
-        };
-        if !slots.is_empty() {
-            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            for slot in slots {
-                textures.changed(slot, frame, frame);
-            }
-        }
     }
 
     /// Whether host slot `index` shows the placed texture the title's record
@@ -5894,19 +5861,6 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
         }
         _ => false,
     }
-}
-
-/// The placed texture a shader view made from the record `key` shows (no
-/// level asked for, as [`placed_texture`] does).
-fn placed_of(key: u64) -> Option<crate::object::This> {
-    let View::Placed(false, resource, desc) = view_at(key as u32, (key >> 32) as u32)? else {
-        return None;
-    };
-    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    if resource[0] == 1 || address == 0 {
-        return None;
-    }
-    crate::resource::texture_at(address, &resource)
 }
 
 /// Resolve both view types through the same placed resource. UAV words use
