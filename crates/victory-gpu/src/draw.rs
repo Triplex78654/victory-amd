@@ -747,16 +747,6 @@ fn heap_spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_none_or(|v| v != "0"))
 }
 
-/// Passes between two of those parts (`VICTORY_HEAP_SPREAD_EVERY`, default 1:
-/// every pass). A part is 4,000 to 6,000 slots, some 30 ms a frame while
-/// driving; at 4 each slot is looked at again for no write every 64 passes.
-fn heap_spread_every() -> u64 {
-    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| {
-        std::env::var("VICTORY_HEAP_SPREAD_EVERY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 16)
-    })
-}
-
 /// The host copy and range the buffer view of each of a heap's slots reads
 /// ([`State::heap_buffers`]), by slot.
 #[cfg(test)]
@@ -1328,8 +1318,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         host.buffer_changes()
     };
     let all = kept.passes == 0 || (kept.passes.is_multiple_of(HEAP_ROUND) && !heap_spread());
-    let every = heap_spread_every();
-    let spread = !all && heap_spread() && kept.passes.is_multiple_of(every);
+    let spread = !all && heap_spread();
     crate::phase2_prof::inc(if all {
         crate::phase2_prof::c::HBP_PASS_ALL
     } else if spread {
@@ -1345,7 +1334,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             kept.clear_all();
             host.buffer_slots()
         } else if spread {
-            let part = (kept.passes / every % HEAP_ROUND) as u32;
+            let part = (kept.passes % HEAP_ROUND) as u32;
             kept.prune_stale_in_part(part, heap, host);
             let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
             if !changed.is_empty() {
