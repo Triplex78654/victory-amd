@@ -8044,19 +8044,27 @@ impl HostList {
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
-        self.changed_something();
+        let every = settle_bumps_always();
+        if every {
+            self.changed_something();
+        }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+        let (before, new) = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
-                None
+                (None, true)
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                (before != wanted).then_some(before)
+                ((before != wanted).then_some(before), false)
             }
         };
         drop(states);
+        // A settle to the state the texture is already in changes nothing the
+        // readiness caches keyed on the list's epoch depend on.
+        if !every && (new || before.is_some()) {
+            self.changed_something();
+        }
         if let Some(before) = before {
             let barrier = transition(
                 &copy.texture,
@@ -9243,6 +9251,14 @@ impl HostList {
         }
         uploads
     }
+}
+
+/// Whether [`HostList::settle`] moves the list's epoch on every call
+/// (`VICTORY_SETTLE_EPOCH_ALWAYS=1`, as before) or only when the texture's
+/// state is new or changes (the default).
+fn settle_bumps_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SETTLE_EPOCH_ALWAYS").is_some_and(|v| v == "1"))
 }
 
 /// The numbers of [`HostList::epoch`].
