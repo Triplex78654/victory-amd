@@ -115,7 +115,15 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Of `READ_BACKS`: the lists' read-backs, the card's steps done, our
+    /// own landed, the lists' tables let go.
+    pub(crate) const RB_LISTS: usize = 26;
+    pub(crate) const RB_CARD: usize = 27;
+    pub(crate) const RB_OWN: usize = 28;
+    pub(crate) const RB_TABLES: usize = 29;
+    /// Of `RB_LISTS`: the textures shaders wrote, tiled into title memory.
+    pub(crate) const RB_TEX: usize = 30;
+    pub(crate) const COUNT: usize = 31;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -154,7 +162,7 @@ pub(crate) fn log(frames: f64) {
          looking through copies in the PC's memory {:.2} ms beside them and {:.2} ms more; merging what was fetched {:.2} ms \
          ({:.2} ms on all threads, {:.0} jobs), merging the others {:.2} ms ({:.2} on all threads); of the threads' time \
          {:.2} ms waiting for the title's bytes going in, {:.2} ms opening or noting guards; then ranges done with {:.2} ms, \
-         read-backs and lists {:.2}, the title told {:.2}, the rest {:.2}",
+         read-backs and lists {:.2} (read-backs {:.2} of which textures {:.2}, card steps {:.2}, ours landed {:.2}, tables let go {:.2}), the title told {:.2},          the rest {:.2}",
         u8::from(on()),
         threads(),
         ms(stat::GATHER),
@@ -169,6 +177,11 @@ pub(crate) fn log(frames: f64) {
         ms(stat::NOTES),
         ms(stat::DONE),
         ms(stat::READ_BACKS),
+        ms(stat::RB_LISTS),
+        ms(stat::RB_TEX),
+        ms(stat::RB_CARD),
+        ms(stat::RB_OWN),
+        ms(stat::RB_TABLES),
         ms(stat::TOLD),
         ms(stat::REST),
     );

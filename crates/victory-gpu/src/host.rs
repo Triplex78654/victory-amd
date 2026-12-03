@@ -4877,10 +4877,14 @@ fn read_backs_of<'a>(lists: impl Iterator<Item = &'a HostList>) {
         }
     }
     // One after another on this thread: the kept threads' pool takes one
-    // batch at a time, and the submitting thread's refreshes would wait.
+    // batch at a time, and the submitting thread's refreshes would wait. (On
+    // 4 threads they took longer still, 20-33 ms a frame against 22-25: user's
+    // run 2026-12-03 06:01.)
+    let tiling = std::time::Instant::now();
     for back in last.into_values() {
         crate::texback::land(back);
     }
+    crate::land::spent(crate::land::stat::RB_TEX, tiling);
     drop(deferred);
     for list in lists {
         read_backs(list, false);
@@ -6178,18 +6182,23 @@ impl Host {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    use crate::land::{spent, stat};
                     read_backs_of(flight.order.iter().map(|&i| flight.lists[i].host()));
+                    let part = spent(stat::RB_LISTS, telling);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
+                    let part = spent(stat::RB_CARD, part);
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    let part = spent(stat::RB_OWN, part);
                     for detached in &mut flight.lists {
                         detached.release_tables();
                     }
+                    spent(stat::RB_TABLES, part);
                     landed.push((flight.lists, flight.order));
-                    crate::land::spent(crate::land::stat::READ_BACKS, telling)
+                    spent(stat::READ_BACKS, telling)
                 }
                 Late::Write(at, what, bytes) => {
                     what.write(at as *mut u8, bytes);
