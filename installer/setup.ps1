@@ -91,14 +91,14 @@ if (-not (Test-Path (Join-Path $env:SystemRoot "System32\vcruntime140.dll"))) {
 # ---------------------------------------------------------------- copy files
 Step "3/4 Installing VIctory into the game folder"
 $VicDir = Join-Path $GameDir "victory-amd"
-$FfxDir = Join-Path $GameDir "fidelityfx-sdk"
+$FfxDir = Join-Path $VicDir "fidelityfx-sdk"
 $Work = Join-Path $GameDir "_victory-logs"
 foreach ($d in @($VicDir, $FfxDir, $Work)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
 Copy-Item $Exe (Join-Path $VicDir "victory.exe") -Force
 foreach ($t in @("victory-autotune.ps1", "victory-graphics.ps1")) { Copy-Item (Join-Path $Payload $t) (Join-Path $VicDir $t) -Force }
 Copy-Item (Join-Path $Payload "controls") (Join-Path $VicDir "controls") -Recurse -Force
 Get-ChildItem $Ffx -Filter *.dll | Copy-Item -Destination $FfxDir -Force
-Ok "Installed victory-amd\victory.exe and fidelityfx-sdk\ (AMD FidelityFX SDK 2.x DLLs)"
+Ok "Installed victory-amd\victory.exe and its private fidelityfx-sdk\ files"
 $Seed = Join-Path $Payload "cache-seed\early-pipelines.txt"
 if (Test-Path $Seed) {
     $pipes = Join-Path $env:LOCALAPPDATA "victory\cache\pipelines"
@@ -142,7 +142,7 @@ set VICTORY_PORT_ALL=1
 set VICTORY_WINDOW_KB=512
 set VICTORY_PORT_GUARD=1
 set VICTORY_PORT_JOURNAL=1
-set "VICTORY_FIDELITYFX_DIR=%GAME_DIR%\fidelityfx-sdk"
+set "VICTORY_FIDELITYFX_DIR=%GAME_DIR%\victory-amd\fidelityfx-sdk"
 set VICTORY_FRAME_INTERVAL_MS=33.333
 set VICTORY_FPS_CAP=30
 set VICTORY_PIPELINE_WAIT_MS=50
@@ -194,13 +194,11 @@ $files["UNINSTALL VIctory.cmd"] = @'
 @echo off
 set "GAME_DIR=%~dp0"
 if "%GAME_DIR:~-1%"=="\" set "GAME_DIR=%GAME_DIR:~0,-1%"
-echo Removes ONLY the VIctory files (victory-amd, fidelityfx-sdk, _victory-logs, Play launchers).
-echo Your game files are not touched.
+echo Removes VIctory's dedicated runtime folder and generated Play launchers.
+echo Existing _victory-logs and any shared fidelityfx-sdk folder are preserved.
 set /p OK="Type YES to remove: "
 if /i not "%OK%"=="YES" exit /b 0
 rmdir /s /q "%GAME_DIR%\victory-amd" 2>nul
-rmdir /s /q "%GAME_DIR%\fidelityfx-sdk" 2>nul
-rmdir /s /q "%GAME_DIR%\_victory-logs" 2>nul
 __DELS__echo Removed. The shader cache stays in %LOCALAPPDATA%\victory (delete it by hand to free space).
 pause
 del "%~f0"
