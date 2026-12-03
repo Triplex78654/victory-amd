@@ -1674,11 +1674,26 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
+/// Bytes of snapshot buffers the pool keeps (`VICTORY_SNAPSHOT_POOL_MB`;
+/// default 128 MB with limited host RAM, which a 32 GB PC counts as, else
+/// 512 MB). A buffer let go past it is memory given back to the kernel and
+/// faulted in fresh by the next snapshot of that size.
+fn snapshot_pool_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mb| mb << 20)
+            .unwrap_or(if crate::residency::limited_host_ram() { 128 << 20 } else { 512 << 20 })
+    })
+}
+
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    let kept = if crate::residency::limited_host_ram() { 128 << 20 } else { 512 << 20 };
+    let kept = snapshot_pool_bytes();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
