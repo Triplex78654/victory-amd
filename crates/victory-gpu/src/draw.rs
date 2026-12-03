@@ -436,6 +436,16 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// Slots of the two direct-mapped SRV caches below (a power of two). 256 held
+/// a fraction of the 7,000-9,000 draws of a frame while driving.
+const SRV_CACHE_SLOTS: usize = 4096;
+
+/// A cache of `SRV_CACHE_SLOTS` defaults, made on the heap (200 KB would
+/// not fit some threads' stacks).
+fn srv_cache<T: Copy + Default>() -> Box<[T; SRV_CACHE_SLOTS]> {
+    vec![T::default(); SRV_CACHE_SLOTS].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
+}
+
 /// Direct-mapped cache entry for an SRV direct-table slot already mirrored,
 /// marked readable, and tabled at `epoch` for `tested_depth` in this list.
 #[derive(Clone, Copy, Default)]
@@ -460,8 +470,8 @@ struct SrvReadableEntry {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
-    direct_srv: Option<Box<[DirectSrvEntry; 256]>>,
-    srv_readable: Option<Box<[SrvReadableEntry; 256]>>,
+    direct_srv: Option<Box<[DirectSrvEntry; SRV_CACHE_SLOTS]>>,
+    srv_readable: Option<Box<[SrvReadableEntry; SRV_CACHE_SLOTS]>>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -4257,7 +4267,7 @@ impl State {
     #[inline]
     fn srv_readable_hit(&self, words: [u32; 3], tested_depth: usize, epoch: u64) -> Option<bool> {
         let cache = self.srv_readable.as_ref()?;
-        let slot = ((words[1] ^ words[2].rotate_left(7)) as usize) & 255;
+        let slot = ((words[1] ^ words[2].rotate_left(7)) as usize) & (SRV_CACHE_SLOTS - 1);
         let e = &cache[slot];
         if e.words == words
             && e.tested_depth == tested_depth
@@ -4274,8 +4284,8 @@ impl State {
     fn note_srv_readable(&mut self, words: [u32; 3], tested_depth: usize, epoch: u64, depth_hit: bool) {
         let cache = self
             .srv_readable
-            .get_or_insert_with(|| Box::new([SrvReadableEntry::default(); 256]));
-        let slot = ((words[1] ^ words[2].rotate_left(7)) as usize) & 255;
+            .get_or_insert_with(srv_cache);
+        let slot = ((words[1] ^ words[2].rotate_left(7)) as usize) & (SRV_CACHE_SLOTS - 1);
         cache[slot] = SrvReadableEntry { words, tested_depth, epoch, depth_hit };
     }
 
@@ -4296,7 +4306,7 @@ impl State {
             let tested = TESTED_DEPTH.get();
             let epoch = list.write_epoch();
             if words[0] == crate::descriptor::VIEW_TAG {
-                let slot = (((handle >> 5) ^ u64::from(words[1]) ^ (u64::from(words[2]) << 1)) as usize) & 255;
+                let slot = (((handle >> 5) ^ u64::from(words[1]) ^ (u64::from(words[2]) << 1)) as usize) & (SRV_CACHE_SLOTS - 1);
                 if let Some(cache) = self.direct_srv.as_ref() {
                     let e = &cache[slot];
                     if e.handle == handle
@@ -4334,7 +4344,7 @@ impl State {
                     }
                     let cache = self
                         .direct_srv
-                        .get_or_insert_with(|| Box::new([DirectSrvEntry::default(); 256]));
+                        .get_or_insert_with(srv_cache);
                     cache[slot] = DirectSrvEntry {
                         handle,
                         words,
