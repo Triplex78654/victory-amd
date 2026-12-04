@@ -25,8 +25,8 @@ const EVERY: Duration = Duration::from_millis(250);
 const GLYPH: (u32, u32) = (5, 7);
 
 /// Logical canvas dimensions (1x at <=1600p, 2x at 4K).
-const BASE_W: u32 = 570;
-const BASE_H: u32 = 120;
+const BASE_W: u32 = 330;
+const BASE_H: u32 = 556;
 
 /// Logical dimensions of the automatic shader-compilation banner.
 const BANNER_W: u32 = 480;
@@ -596,6 +596,24 @@ struct Snapshot {
     sys_ram_total_gb: f64,
     sys_commit_gb: f64,
     history_ms: Vec<f32>,
+    /// Textures picked by index waiting for room on the card.
+    tex_waiting: u64,
+    /// The title patches asked for at start (`VICTORY_ENGINE_STATUS_*`): applied, asked.
+    /// Recent fps/60, CPU, RAM and VRAM/budget shares, one per text, oldest first.
+    trend: Vec<[f32; 4]>,
+    engine: (u32, u32),
+}
+
+/// How many of the engine patches asked for were applied (`crate`
+/// `victory_loader::engine` notes each as `VICTORY_ENGINE_STATUS_<name>=Done|Differs|Failed`
+/// before the title runs, so this is read once).
+fn engine_status() -> (u32, u32) {
+    static STATUS: OnceLock<(u32, u32)> = OnceLock::new();
+    *STATUS.get_or_init(|| {
+        std::env::vars()
+            .filter(|(k, _)| k.starts_with("VICTORY_ENGINE_STATUS_"))
+            .fold((0, 0), |(done, all), (_, v)| (done + u32::from(v == "Done"), all + 1))
+    })
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -659,68 +677,125 @@ fn upscale_labels(s: &Snapshot) -> (String, String) {
     (format!("{}X{}>{}X{}", render[0], render[1], output[0], output[1]), format!("FSR{version} {mode}"))
 }
 
-/// Paints the HUD in the style of a compact monitoring overlay (rows of
-/// value + small unit, an FPS row, a frame-time line), on a dark strip.
+/// Paints the HUD as a tall column: a gradient strip on top, label on the
+/// left and value on the right in sections (frame, runtime, memory, machine),
+/// the hardware in small type, then the recent trends and per-core bars.
 fn paint_hud(s: &Snapshot) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
-    // Big value then its small unit; returns the next x.
-    let val = |c: &mut Canvas, x: u32, y: u32, color: [u8; 3], v: &str, unit: &str| -> u32 {
-        let x = c.text(x, y, 2, color, v);
-        c.text(x + 2, y + 7, 1, color, unit) + 4
+    let (left, right) = (10u32, BASE_W - 10);
+    let width = |px: u32, t: &str| t.len() as u32 * (GLYPH.0 + 1) * px;
+    // Top strip: pink to cyan.
+    for x in 0..BASE_W {
+        let t = x as f32 / (BASE_W - 1) as f32;
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
+        c.rect(x, 0, 1, 3, [mix(PINK[0], CYAN[0]), mix(PINK[1], CYAN[1]), mix(PINK[2], CYAN[2])]);
+    }
+    let mut y = 10u32;
+    let row = |c: &mut Canvas, y: &mut u32, label: &str, value: &str, color: [u8; 3]| {
+        c.text(left, *y, 2, WHITE, label);
+        c.text(right.saturating_sub(width(2, value)), *y, 2, color, value);
+        *y += 18;
     };
-    let (col1, col2, col3, col4) = (8u32, 296u32, 376u32, 476u32);
+    let rule = |c: &mut Canvas, y: &mut u32| {
+        c.rect(left, *y, right - left, 1, BAR_BG);
+        *y += 6;
+    };
+    let alert = |bad: bool| if bad { YELLOW } else { CYAN };
 
-    // Row 1: CPU name | CPU load | process RAM | frame (ms).
-    c.text(col1, 4, 2, CYAN, &trunc(&short_name(&s.cpu_name), 23));
-    val(&mut c, col2, 4, ORANGE_T, &format!("{:.0}", s.cpu_pct), "%");
-    val(&mut c, col3, 4, ORANGE_T, &format!("{:.1}", s.proc_ram_gb), "GB");
-    val(&mut c, col4, 4, ORANGE_T, &format!("{:.1}", s.frame_ms), "MS");
-
-    // Row 2: system RAM | used / total.
-    c.text(col1, 22, 2, CYAN, &trunc(&s.ram_name, 23));
-    val(&mut c, col2, 22, ORANGE_T, &format!("{:.0}", (s.sys_ram_used_gb / s.sys_ram_total_gb.max(1.0) * 100.0).round()), "%");
-    val(&mut c, col3, 22, ORANGE_T, &format!("{:.1}", s.sys_ram_used_gb), "GB");
-    val(&mut c, col4, 22, ORANGE_T, &format!("{:.1}", s.sys_commit_gb), "CMT");
-
-    // Row 3: GPU name | GPU load | VRAM | shared.
-    c.text(col1, 40, 2, CYAN, &trunc(&short_name(&s.gpu_name), 23));
-    val(&mut c, col2, 40, ORANGE_T, &format!("{}", s.gpu_pct), "%");
-    val(&mut c, col3, 40, ORANGE_T, &display_gib(s.vram_local.map(|v| v.0)), "GB");
-    val(&mut c, col4, 40, ORANGE_T, &display_gib(s.vram_shared), "SH");
-
-    // Row 4: FPS | 1% low | GPU ms | frame time.
-    c.text(col1, 62, 2, PINK, "FPS");
     let shown_fps = s.fg_out_fps.unwrap_or(s.fps);
-    val(&mut c, 70, 58, WHITE, &format!("{:.0}", shown_fps.round()), "FPS");
-    val(&mut c, col2 + 4, 58, WHITE, &format!("{:.0}", s.low1_fps.round()), "1%");
-    val(&mut c, col3, 58, WHITE, &format!("{:.1}", s.gpu_ms), "GPU");
-    val(&mut c, col4, 58, WHITE, &format!("{:.1}", s.frame_ms), "MS");
+    row(&mut c, &mut y, "FPS", &format!("{shown_fps:.1}"), CYAN);
+    row(&mut c, &mut y, "FRAME", &format!("{:.1} MS", s.frame_ms), WHITE);
+    row(&mut c, &mut y, "1% LOW", &format!("{:.0} FPS", s.low1_fps), WHITE);
+    row(&mut c, &mut y, "LONGEST", &format!("{:.0} MS", s.max_ms), alert(s.max_ms > 100.0));
+    rule(&mut c, &mut y);
 
-    // Row 5: draws and frame generation | resolution | upscaler.
-    let x = val(&mut c, col1, 80, WHITE, &format!("{}", s.draws), "DRAWS");
-    let (fg_text, fg_color) = fg_label(s);
-    c.text(x + 10, 84, 1, fg_color, &fg_text);
+    // Where the frame goes: the submitting thread (the limit when the CPU is)
+    // and the card's queue (busy time from its idle clock, not shader time).
+    let share = s.submit_ms / s.frame_ms.max(0.001);
+    row(&mut c, &mut y, "SUBMIT", &format!("{:.1} MS", s.submit_ms), alert(share > 0.6));
+    row(&mut c, &mut y, "GPU QUEUE", &format!("{:.1} MS", s.gpu_ms), WHITE);
+    row(&mut c, &mut y, "DRAWS", &format!("{}", s.draws), WHITE);
+    row(&mut c, &mut y, "DROPPED", &format!("{}", s.dropped), alert(s.dropped > 0));
+    let hitches = s.history_ms.iter().filter(|&&ms| ms > 100.0).count();
+    row(&mut c, &mut y, "HITCHES", &format!("{hitches}"), alert(hitches > 0));
+    rule(&mut c, &mut y);
+
     let (res_text, up_text) = upscale_labels(s);
-    c.text(col2, 84, 1, CYAN, &res_text);
-    c.text(col4, 84, 1, ORANGE_T, &up_text);
+    row(&mut c, &mut y, "OUTPUT", &res_text, WHITE);
+    row(&mut c, &mut y, "UPSCALER", &up_text, CYAN);
+    let (fg_text, fg_color) = fg_label(s);
+    row(&mut c, &mut y, "FRAME GEN", &fg_text, fg_color);
+    if s.engine.1 > 0 {
+        row(&mut c, &mut y, "ENGINE", &format!("{}/{} OK", s.engine.0, s.engine.1), alert(s.engine.0 != s.engine.1));
+    }
+    rule(&mut c, &mut y);
 
-    // Row 6: the frame-time label right against its line (newest on the
-    // right, 33 ms at mid-height).
-    let label_w = 9 * (GLYPH.0 + 1);
-    c.text(col1, 104, 1, PINK, "FRAMETIME");
-    let gx = col1 + label_w + 4;
-    let (gy, gh) = (98u32, 18u32);
-    let gw = BASE_W - 8 - gx;
-    // The whole history stretched over the line's width, from the label on.
+    row(&mut c, &mut y, "GAME RAM", &format!("{:.1} GB", s.proc_ram_gb), WHITE);
+    let over = s.vram_local.is_some_and(|(used, budget)| budget > 0 && used > budget);
+    let vram = s.vram_local.map_or_else(|| "N/A".to_owned(), |(u, b)| format!("{:.1}/{:.1} GB", gib(u), gib(b)));
+    row(&mut c, &mut y, "VRAM", &vram, alert(over));
+    row(&mut c, &mut y, "SHARED", &format!("{} GB", display_gib(s.vram_shared)), alert(s.vram_shared.is_some_and(|n| n > 1 << 30)));
+    row(&mut c, &mut y, "TEX WAIT", &format!("{}", s.tex_waiting), alert(s.tex_waiting > 0));
+    rule(&mut c, &mut y);
+
+    row(&mut c, &mut y, "CPU PC", &format!("{:.0}%", s.cpu_pct), alert(s.cpu_pct > 90.0));
+    row(&mut c, &mut y, "GPU BUSY", &format!("{}%", s.gpu_pct), WHITE);
+    let free = (s.sys_ram_total_gb - s.sys_ram_used_gb).max(0.0);
+    row(&mut c, &mut y, "FREE RAM", &format!("{free:.1}/{:.0} GB", s.sys_ram_total_gb), alert(free < 2.0));
+    row(&mut c, &mut y, "COMMIT", &format!("{:.1} GB", s.sys_commit_gb), alert(s.sys_commit_gb > s.sys_ram_total_gb));
+    rule(&mut c, &mut y);
+
+    for line in [
+        format!("CPU {}", short_name(&s.cpu_name)),
+        format!("RAM {}", s.ram_name),
+        format!("GPU {}", short_name(&s.gpu_name)),
+    ] {
+        c.text(left, y, 1, MUTED, &trunc(&line, 50));
+        y += 10;
+    }
+    y += 4;
+
+    // Trends, newest on the right: each a filled strip over its own height.
+    let gx = left + 44;
+    let gw = right - gx;
+    for (i, (name, color)) in [("FPS/60", CYAN), ("CPU", PINK), ("RAM", ORANGE_T), ("VRAM", YELLOW)].into_iter().enumerate() {
+        c.text(left, y + 3, 1, MUTED, name);
+        c.rect(gx, y, gw, 12, BAR_BG);
+        let n = s.trend.len();
+        for x in 0..gw {
+            if n == 0 {
+                break;
+            }
+            let v = s.trend[(x as usize * n / gw as usize).min(n - 1)][i].clamp(0.0, 1.0);
+            let h = (v * 12.0).round() as u32;
+            c.rect(gx + x, y + 12 - h, 1, h, color);
+        }
+        y += 15;
+    }
+
+    // One bar per logical core, red past 90 %.
+    c.text(left, y + 3, 1, MUTED, "CORES");
+    let step = (gw / s.cores_pct.len().max(1) as u32).max(3);
+    for (i, &pct) in s.cores_pct.iter().enumerate() {
+        let x = gx + i as u32 * step;
+        let h = ((pct / 100.0) * 12.0).round().clamp(1.0, 12.0) as u32;
+        c.rect(x, y, step - 1, 12, BAR_BG);
+        c.rect(x, y + 12 - h, step - 1, h, if pct > 90.0 { YELLOW } else { CYAN });
+    }
+    y += 16;
+
+    // Frame times, 66.7 ms at the top.
+    c.text(left, y + 6, 1, MUTED, "FRAMES");
+    let gh = 20u32;
     let n = s.history_ms.len();
     let mut last: Option<u32> = None;
     for x in 0..gw {
-        let Some(&ms) = (n > 0).then(|| &s.history_ms[(x as usize * n / gw.max(1) as usize).min(n - 1)]) else { break };
+        let Some(&ms) = (n > 0).then(|| &s.history_ms[(x as usize * n / gw as usize).min(n - 1)]) else { break };
         let frac = (ms / 66.7).clamp(0.0, 1.0);
-        let y = gy + gh - 1 - (frac * (gh - 1) as f32) as u32;
-        let (top, bottom) = last.map_or((y, y), |l| (l.min(y), l.max(y)));
-        c.rect(gx + x, top, 1, bottom - top + 1, WHITE);
-        last = Some(y);
+        let yy = y + gh - 1 - (frac * (gh - 1) as f32) as u32;
+        let (top, bottom) = last.map_or((yy, yy), |l| (l.min(yy), l.max(yy)));
+        c.rect(gx + x, top, 1, bottom - top + 1, if ms > 100.0 { YELLOW } else { WHITE });
+        last = Some(yy);
     }
     c
 }
@@ -906,6 +981,7 @@ pub(super) struct Panel {
     before: Counters,
     last_fg_generated: u64,
     history: VecDeque<f32>,
+    trend: VecDeque<[f32; 4]>,
     cpu: CpuMeter,
     last_size: (u32, u32),
     snap: Option<Snapshot>,
@@ -934,6 +1010,7 @@ impl Panel {
             before: Counters::default(),
             last_fg_generated: 0,
             history: VecDeque::with_capacity(HISTORY),
+            trend: VecDeque::with_capacity(HISTORY),
             cpu: CpuMeter::default(),
             last_size: (0, 0),
             snap: None,
@@ -1081,6 +1158,16 @@ impl Panel {
             sys_ram_total_gb: gib(sys_total),
             sys_commit_gb: gib(sys_commit),
             history_ms: self.history.iter().copied().collect(),
+            tex_waiting: crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
+            engine: engine_status(),
+            trend: {
+                if self.trend.len() == HISTORY {
+                    self.trend.pop_front();
+                }
+                let vram = local.map_or(0.0, |v| v.CurrentUsage as f32 / v.Budget.max(1) as f32);
+                self.trend.push_back([(fps / 60.0) as f32, self.cpu.total_pct / 100.0, (sys_used as f64 / sys_total.max(1) as f64) as f32, vram]);
+                self.trend.iter().copied().collect()
+            },
         });
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
@@ -1220,6 +1307,9 @@ mod tests {
         sys_ram_total_gb: 61.4,
         sys_commit_gb: 48.0,
         history_ms: vec![28.0, 31.0, 85.0, 32.0],
+        tex_waiting: 42456,
+        engine: (1, 2),
+        trend: vec![[0.5, 0.8, 0.6, 1.1]; 8],
     }
     }
 
@@ -1234,7 +1324,9 @@ mod tests {
             assert_eq!(packed.len(), pitch * height as usize);
             let mut border = [0u8; 4];
             encode(DXGI_FORMAT_R10G10B10A2_UNORM, BG, &mut border);
-            assert_eq!(&packed[0..4], &border);
+            // Below the gradient strip, at the left edge: the background.
+            let at = pitch * 5 * scale as usize;
+            assert_eq!(&packed[at..at + 4], &border);
         }
     }
 

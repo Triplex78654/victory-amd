@@ -894,6 +894,8 @@ fn record_status(env_name: &str, result: Patched) {
         Patched::Differs => "Differs",
         Patched::Failed(_) => "Failed",
     };
+    // In the run's log too: the lines below go to the console, which the launcher hides.
+    tracing::info!(switch = env_name.trim_start_matches("VICTORY_ENGINE_STATUS_"), status, "engine: patch");
     // SAFETY: called single-threaded at startup before title execution.
     unsafe {
         std::env::set_var(env_name, status);
