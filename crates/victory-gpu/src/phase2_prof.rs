@@ -406,6 +406,45 @@ pub(crate) fn span(slot: usize) -> Span {
     }
 }
 
+/// Time, calls and bytes of D3D12 buffer creations by the line of code that
+/// asked (the profiler's `alloc`, split): which caller makes the hitches'
+/// allocations. Logged with `PHASE2_SYS`, then reset.
+static ALLOC_SITES: Mutex<Vec<(&'static str, u32, u64, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Notes one buffer creation from `at` of `bytes` when dropped.
+pub(crate) struct AllocSite {
+    at: Option<(&'static std::panic::Location<'static>, u64, Instant)>,
+}
+
+#[inline(always)]
+pub(crate) fn alloc_site(at: &'static std::panic::Location<'static>, bytes: u64) -> AllocSite {
+    AllocSite { at: on().then(|| (at, bytes, Instant::now())) }
+}
+
+impl Drop for AllocSite {
+    fn drop(&mut self) {
+        let Some((at, bytes, began)) = self.at else { return };
+        let ns = began.elapsed().as_nanos() as u64;
+        let mut sites = ALLOC_SITES.lock().unwrap_or_else(|e| e.into_inner());
+        match sites.iter_mut().find(|s| s.0 == at.file() && s.1 == at.line()) {
+            Some(s) => (s.2, s.3, s.4) = (s.2 + ns, s.3 + 1, s.4 + bytes),
+            None => sites.push((at.file(), at.line(), ns, 1, bytes)),
+        }
+    }
+}
+
+/// The costliest creation sites since the last call, most time first, and resets them.
+fn take_alloc_sites() -> String {
+    let mut sites = std::mem::take(&mut *ALLOC_SITES.lock().unwrap_or_else(|e| e.into_inner()));
+    sites.sort_by(|a, b| b.2.cmp(&a.2));
+    let mut out = String::new();
+    for (file, line, ns, n, bytes) in sites.iter().take(8) {
+        let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+        let _ = write!(out, "{name}:{line} {:.0}ms({n},{}MB) ", *ns as f64 / 1e6, bytes >> 20);
+    }
+    out
+}
+
 impl Drop for Span {
     #[inline(always)]
     fn drop(&mut self) {
@@ -1736,8 +1775,11 @@ fn start_bg_sampler() {
 
                 tracing::info!(
                     target: "phase2_prof",
-                    "PHASE2_SYS ({dt_s:.2}s, +{df}f_begun): proc_cpu={:.1}%(u{tot_u:.1}/k{tot_k:.1}) faults/s={faults_s:.0} io_rd={io_rd_mbs:.1}MB/s({io_rd_ops:.0}ops/s) io_wr={io_wr_mbs:.1}MB/s ws={ws_mb}MB priv={priv_mb}MB({priv_delta:+}MB) free_ram={avail_phys_mb}MB free_commit={avail_commit_mb}MB vram={vram_u}/{vram_b}MB({vram_delta:+}MB) shared={sh_u}/{sh_b}MB | top_threads=[{top}]",
+                    "PHASE2_SYS ({dt_s:.2}s, +{df}f_begun): proc_cpu={:.1}%(u{tot_u:.1}/k{tot_k:.1}) faults/s={faults_s:.0} io_rd={io_rd_mbs:.1}MB/s({io_rd_ops:.0}ops/s) io_wr={io_wr_mbs:.1}MB/s ws={ws_mb}MB priv={priv_mb}MB({priv_delta:+}MB) free_ram={avail_phys_mb}MB free_commit={avail_commit_mb}MB vram={vram_u}/{vram_b}MB({vram_delta:+}MB) shared={sh_u}/{sh_b}MB | window_spares={}/{} | alloc_sites=[{}] | top_threads=[{top}]",
                     tot_u + tot_k,
+                    crate::shadow::WINDOW_SPARE_STATS[0].load(Relaxed),
+                    crate::shadow::WINDOW_SPARE_STATS[1].load(Relaxed),
+                    take_alloc_sites(),
                 );
             }
         });

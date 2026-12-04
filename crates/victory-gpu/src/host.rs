@@ -10710,6 +10710,7 @@ impl Host {
     #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        let _site = crate::phase2_prof::alloc_site(at, size);
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[0].fetch_add(1, Ordering::Relaxed);
@@ -12044,6 +12045,7 @@ impl Host {
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        let _site = crate::phase2_prof::alloc_site(at, size);
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
@@ -12138,6 +12140,7 @@ impl Host {
     #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        let _site = crate::phase2_prof::alloc_site(at, size);
         if !self.mapped_card_memory() {
             return None;
         }
@@ -12204,7 +12207,9 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let _site = crate::phase2_prof::alloc_site(std::panic::Location::caller(), size);
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[4].fetch_add(1, Ordering::Relaxed);

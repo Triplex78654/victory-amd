@@ -3145,6 +3145,13 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        // A window's own buffer in the PC's memory, held by nothing else:
+        // kept for the next window of its size (`spare_window`).
+        if self.window && !self.mapped && self.card.is_none() && !self.data.is_null()
+            && crate::host::references(&self.buffer) == 1
+        {
+            keep_spare_window(self.len, self.buffer.clone(), self.data);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if crate::census::on() {
@@ -6514,7 +6521,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         register_carded(&shadow);
         return finish(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let (buffer, data) = match spare_window(len) {
+        Some(spare) => spare,
+        None => host()?.shared_buffer(len)?,
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -6548,6 +6558,58 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         register_carded(&shadow);
     }
     finish(shadow)
+}
+
+/// Buffers of windows let go ([`let_go_idle`]), by size, oldest first, and
+/// their bytes. Driving, the world's streaming lets windows go and asks for
+/// them again seconds later: 19,423 buffers (21 GB) made in four minutes,
+/// 37 s of creation, the costliest of all (run 20261204-060330's
+/// allocation sites). One of the same size is used again instead, zeroed
+/// as a new one is.
+#[allow(clippy::type_complexity)]
+static WINDOW_SPARES: Mutex<(std::collections::VecDeque<(u64, ID3D12Resource, usize)>, u64)> =
+    Mutex::new((std::collections::VecDeque::new(), 0));
+
+/// Since the start: windows given a kept buffer, buffers kept.
+pub(crate) static WINDOW_SPARE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The most bytes of such buffers kept (`VICTORY_WINDOW_SPARE_MB`, 384;
+/// 0: none, every window makes its own as before).
+fn window_spare_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(384) << 20
+    })
+}
+
+fn keep_spare_window(len: u64, buffer: ID3D12Resource, data: *mut u8) {
+    let most = window_spare_most();
+    if len > most {
+        return;
+    }
+    let mut spares = WINDOW_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+    while spares.1 + len > most {
+        let Some((gone, ..)) = spares.0.pop_front() else { break };
+        spares.1 -= gone;
+    }
+    spares.0.push_back((len, buffer, data as usize));
+    spares.1 += len;
+    WINDOW_SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A kept buffer of exactly `len` bytes and its mapping, zeroed.
+fn spare_window(len: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let (buffer, data) = {
+        let mut spares = WINDOW_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        let at = spares.0.iter().rposition(|s| s.0 == len)?;
+        let (len, buffer, data) = spares.0.remove(at)?;
+        spares.1 -= len;
+        (buffer, data as *mut u8)
+    };
+    // SAFETY: the buffer's own mapping of `len` bytes, held by nothing else.
+    unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+    WINDOW_SPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some((buffer, data))
 }
 
 /// Copies of single buffer views' own bytes ([`exact`]), by (start,
