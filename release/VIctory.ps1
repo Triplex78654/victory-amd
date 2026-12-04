@@ -57,6 +57,9 @@ function Get-Hardware {
 $Defaults = [ordered]@{
     GameDir = ''; Quality = 'Auto'; Resolution = 'Auto'; Console = 'Auto'; FrameRate = 'Locked 30'; RayTracing = 'Off'
     Window = 'Borderless'; Overlay = 'Off'; Mouse = 'On'; Performance = 'Off'; Upscaler = 'Auto'; UpscaleQuality = 'Performance'; FrameGen = 'Off'; Precompile = 'On'; Ultrawide = 'Off'; SkipIntro = 'Off'; Detail = 'Stock'; Extra = ''
+    # Engine graphics (patches of the title's own settings, each checked byte for byte; Stock leaves it alone).
+    ShadowRes = 'Stock'; Cascades = 'Stock'; ShadowDist = 'Stock'; SmallShadows = 'Stock'; Volumetric = 'Stock'; Trees = 'Stock'
+    Tessellation = 'Stock'; Foliage = 'Stock'; WorldDist = 'Stock'; VehicleDetail = 'Stock'; StreamPool = 'Stock'; TextureMax = 'Auto'; MouseSens = 'Default'
 }
 function Load-Settings {
     $s = [ordered]@{}; foreach ($k in $Defaults.Keys) { $s[$k] = $Defaults[$k] }
@@ -114,9 +117,13 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
         # does not fit spills into system RAM, where the GPU reads it slowly over PCIe (textures load
         # late or stay black). Texture room/keep and window caps below the base's policy corrupted textures.
         'High'   { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_CARD_BUFFERS_MB = 512 }
-        'Medium' { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_TEXTURE_ROOM_PERCENT = 75; $e.VICTORY_TEXTURE_KEEP_PERCENT = 60
-                   $e.VICTORY_CARD_BUFFERS_MB = 1024; $e.VICTORY_CARD_WINDOWS_MB = 768; $e.VICTORY_CARD_WINDOWS_PERCENT = 70
-                   $e.VICTORY_CARD_ROOM_FOR_TARGETS_MB = 2560 }
+        # Medium (12 GB, measured on an RX 6750 XT): the room kept for buffer copies and targets that
+        # never came held textures 1.5 GB under their line (1,800 black a minute standing); with it
+        # gone and the code's own room (91 %): none, 17.5 fps. Blurry rather than black when full.
+        'Medium' { $e.VICTORY_TEXTURE_MAX = 1024; $e.VICTORY_TEXTURE_KEEP_PERCENT = 60
+                   $e.VICTORY_CARD_BUFFERS_MB = 512; $e.VICTORY_CARD_WINDOWS_MB = 768; $e.VICTORY_CARD_WINDOWS_PERCENT = 70
+                   $e.VICTORY_CARD_ROOM_FOR_TARGETS_MB = 0; $e.VICTORY_PRESSURE_LEVELS = 3
+                   $e.VICTORY_ASK_NORESET = 1; $e.VICTORY_ASK_SPREAD = 1; $e.VICTORY_TEXTURE_DUE_CURSOR = 1 }
         'Low'    { # fits 8 GB cards (RX 7600 / RX 6600)
                    $e.VICTORY_TEXTURE_MAX = 512; $e.VICTORY_TEXTURE_KEEP_PERCENT = 40; $e.VICTORY_TEXTURE_ROOM_PERCENT = 65
                    $e.VICTORY_TEXTURE_STAGE_MB = 64; $e.VICTORY_CARD_BUFFERS_MIN_KB = 128; $e.VICTORY_CARD_BUFFERS_MB = 768
@@ -127,7 +134,13 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # PCs under 24 GB (less commit, at the cost of disk reads): on 32 GB it went out to disk and came
     # back while the world streamed in, frames of 200+ ms while moving.
     if ($hw.RamGB -lt 24) { $e.VICTORY_FILE_PHYSICAL = 1 } else { $e.VICTORY_FILE_PHYSICAL = 0 }
-    $e.VICTORY_LIST_IDLE_MOST = 128; $e.VICTORY_LIST_IDLE_TRIM_S = 30
+    # 128 idle host lists overflowed every frame (~10 lists, ~3 preludes, ~140 card buffers remade per frame,
+    # 23-38 ms of creation); 1024 on 24 GB+ PCs: none remade, submitting thread 41 -> 36 ms, same RAM (2026-12-02).
+    if ($hw.RamGB -ge 24) { $e.VICTORY_LIST_IDLE_MOST = 1024 } else { $e.VICTORY_LIST_IDLE_MOST = 128 }
+    # mimalloc purging freed pages at once (delay 0) cost ~48k page faults/s; 1 s on 24 GB+ PCs: ~16-20k/s,
+    # kernel time -0.1 to -0.4 core, ~0.5 GB more RAM, same fps (2026-12-02).
+    if ($hw.RamGB -ge 24) { $e.MIMALLOC_PURGE_DELAY = 1000 }
+    $e.VICTORY_LIST_IDLE_TRIM_S = 30
     $e.VICTORY_LATE_WAIT_LISTS = 128; $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 96
     $e.VICTORY_STAGING_IDLE_MS = 1000; $e.VICTORY_WINDOW_IDLE_MS = 2000
     # Copies of title memory in the card's memory nothing read for 30 s go (they were kept ten minutes): beach
@@ -242,6 +255,23 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
         'Reduced' { $e.VICTORY_LOD_SCALE = 0.35; $e.VICTORY_SMALL_CULL = 2.5; $res = "$res, reduced detail distance" }
         'Low'     { $e.VICTORY_LOD_SCALE = 0.25; $e.VICTORY_SMALL_CULL = 3.5; $res = "$res, low detail distance" }
     }
+    # Engine graphics column: the runtime's verified title patches (crates/victory-loader/src/engine.rs).
+    $first = { param($v) "$v" -replace ' .*$', '' }   # 'Stock (4)' -> 'Stock', '1280 (low)' -> '1280'
+    $tweaks = 0
+    $v = & $first $s.ShadowRes;     if ($v -ne 'Stock') { $e.VICTORY_LOW_SHADOWS = $v; $tweaks++ }
+    $v = & $first $s.Cascades;      if ($v -ne 'Stock') { $e.VICTORY_SHADOW_CASCADES = $v; $tweaks++ }
+    if ($s.ShadowDist -like 'Short*')  { $e.VICTORY_SHADOW_DIST = 'min'; $tweaks++ }
+    if ($s.SmallShadows -eq 'Off')     { $e.VICTORY_GRASS_SHADOWS = 0; $e.VICTORY_SHADOW_EXTRAS = 0; $tweaks++ }
+    $v = & $first $s.Volumetric;    if ($v -ne 'Stock') { $e.VICTORY_VOLUMETRIC_QUALITY = $v.ToLower(); $tweaks++ }
+    $v = & $first $s.Trees;         if ($v -ne 'Stock') { $e.VICTORY_TREE_QUALITY = $v.ToLower(); $tweaks++ }
+    if ($s.Tessellation -eq 'Low')     { $e.VICTORY_TESS_LOW = 1; $e.VICTORY_TREE_TESS = 0; $tweaks++ }
+    if ($s.Foliage -eq 'Low')          { $e.VICTORY_FOLIAGE_TIER = 'low'; $tweaks++ }
+    switch -Regex ($s.WorldDist)     { '^75' { $e.VICTORY_WORLD_DIST_SCALE = 0.75; $tweaks++ } '^50' { $e.VICTORY_WORLD_DIST_SCALE = 0.5; $tweaks++ } }
+    switch -Regex ($s.VehicleDetail) { '^Reduced' { $e.VICTORY_VEHICLE_LOD_BIAS = 1.0; $tweaks++ } '^Low' { $e.VICTORY_VEHICLE_LOD_BIAS = 2.0; $tweaks++ } }
+    $v = & $first $s.StreamPool;    if ($v -ne 'Stock') { $e.VICTORY_STREAM_POOL_MB = $v; $tweaks++ }
+    $v = & $first $s.TextureMax;    if ($v -ne 'Auto')  { $e.VICTORY_TEXTURE_MAX = $v }
+    $v = & $first $s.MouseSens;     if ($v -ne 'Default') { $e.VICTORY_MOUSE_SENS = $v }
+    if ($tweaks) { $res = "$res, $tweaks engine tweak$(if ($tweaks -gt 1) { 's' })" }
     # Advanced switches: KEY=value pairs separated by ';' (values may contain spaces).
     foreach ($kv in ($s.Extra -split ';')) { if ($kv.Trim() -match '^((?:VICTORY|MIMALLOC)_\w+)=(.*)$') { $e[$Matches[1]] = $Matches[2].Trim() } }
     [pscustomobject]@{ Env = $e; Console = $console; Summary = "$q quality, $res, $($s.FrameRate)" }
@@ -450,20 +480,6 @@ if ($Warm) {
     Set-GameEnv $s (Get-Tier $hw $s); $p = Start-Process -FilePath (New-PrepCmd $hw $false) -WorkingDirectory $Root -NoNewWindow -Wait -PassThru; exit $p.ExitCode
 }
 
-$Red = [Drawing.Color]::FromArgb(237, 28, 36); $Dark = [Drawing.Color]::FromArgb(20, 20, 22)
-$Panel = [Drawing.Color]::FromArgb(38, 38, 42); $Text = [Drawing.Color]::FromArgb(230, 230, 232); $Muted = [Drawing.Color]::FromArgb(150, 150, 156)
-$f = New-Object Windows.Forms.Form -Property @{ Text = "VIctory $Version".Trim(); Size = '520,620'; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedSingle'; MaximizeBox = $false; BackColor = $Dark; ForeColor = $Text; Font = New-Object Drawing.Font('Segoe UI', 10) }
-$title = New-Object Windows.Forms.Label -Property @{ Text = 'VIctory'; Font = New-Object Drawing.Font('Segoe UI Semibold', 22); ForeColor = $Red; Location = '20,12'; AutoSize = $true }
-$vramText = if ($hw.VramGB) { "$($hw.VramGB) GB" } else { 'VRAM ?' }
-$hwText = "$($hw.Gpu) ($($hw.Gen), $vramText)`n$($hw.Cpu), $($hw.RamGB) GB RAM"
-if ($hw.Warning) { $hwText += "`nWarning: $($hw.Warning)" }
-$hwl = New-Object Windows.Forms.Label -Property @{ Text = $hwText; ForeColor = $Muted; Location = '22,58'; Size = $(if ($hw.Warning) { '470,52' } else { '470,40' }) }
-$f.Controls.AddRange(@($title, $hwl))
-
-$y = 110
-$boxes = @{}
-# Hover help (also shown when hovering the row's name).
-$tips = New-Object Windows.Forms.ToolTip -Property @{ AutoPopDelay = 30000; InitialDelay = 300; ReshowDelay = 100 }
 $help = @{
     Console     = "Series S (Auto picks it): recommended. Steadier fps, less memory, vehicle damage and physics look right.`nSeries X: fuller detail, but heavier (often ~20 fps), uses more video memory, and damaged cars can show stretched panels.`nSwitch back to Series S if anything looks wrong."
     Resolution  = "Auto: the profile's own size: Series S 1080p (PC FSR from 720p), Series X 4K (PC FSR to 4K).`nAnother size: the game renders and lays out its HUD for it (the free VI-Ultrawide mod, downloaded once). On Series X the PC FSR and frame generation upscale to it; on Series S the game's own upscaler runs (its FSR only knows 1080p)."
@@ -474,91 +490,414 @@ $help = @{
     Ultrawide   = "Off by default (the mod can break the pause map). On: on a monitor wider than 16:9 (21:9, 32:9) the game runs at the monitor's size with the right FOV and HUD (the free VI-Ultrawide mod, downloaded once).`nWith FSR and frame generation there: Series X profile. On Series S the game's own upscaler runs.`nOff: the profile's own size, shown with bars."
     Detail      = "How far the game keeps full detail and how small a far object can be before it is left out.`nReduced / Low: fewer objects to draw, so more fps where it is busy (each object costs the CPU). Far scenery looks simpler.`nStock: as the console."
     Precompile  = "Before every start, compiles the shaders earlier sessions met, so play does not stutter.`nAbout a second when nothing changed; several minutes after an update or a driver update."
+    ShadowRes   = "Size of the sun's shadow maps. Lower: softer, blockier shadows, less GPU work and memory.`nStock: as the console (Series S picks its own)."
+    Cascades    = "How many shadow layers the game draws (stock 4). Each layer draws the scene's objects again, which costs the CPU here.`nFewer: more fps where the CPU is the limit; far shadows pop in closer."
+    ShadowDist  = "Short: shadows only near the camera (also shrinks every shadow layer). Saves CPU and GPU; far buildings and trees lose their shadows."
+    SmallShadows = "Off: no shadows from grass, smoke, particles and see-through objects. Cheap to lose, saves draws."
+    Volumetric  = "Fog, light shafts and reflection maps. Low: smaller maps (less GPU and memory)."
+    Trees       = "Tree detail tier. Lower: simpler trees, fewer to draw."
+    Tessellation = "Low: flatter ground/road relief and no tree tessellation. Less GPU work."
+    Foliage     = "Low: plants and secondary trees fade out closer."
+    WorldDist   = "How far buildings and objects keep their detailed version (all 3 distance levels). 75 % / 50 %: fewer detailed objects to draw (CPU), far city simpler."
+    VehicleDetail = "Cars switch to simpler models closer to the camera. Reduced / Low: fewer details on traffic, less to draw."
+    StreamPool  = "Memory the game keeps for streamed textures and models (stock about 3.9 GB, Series S).`nLower: less RAM and video memory used (this PC ran out of both), but things may stream in later or blurrier."
+    TextureMax  = "Largest texture size kept on the card. Auto: picked from Quality. The Advanced switches line still wins if it sets VICTORY_TEXTURE_MAX."
+    MouseSens   = "Mouse-look speed (keyboard and mouse mode). Default 2.0."
+}
+
+# ---------- window (WPF) ----------
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="VIctory" Width="1100" Height="720" WindowStartupLocation="CenterScreen"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" ResizeMode="CanMinimize"
+        FontFamily="Segoe UI" TextOptions.TextFormattingMode="Display" UseLayoutRounding="True">
+  <Window.Resources>
+    <SolidColorBrush x:Key="Accent" Color="#ED1C24"/>
+    <SolidColorBrush x:Key="Fg" Color="#E8E8EC"/>
+    <SolidColorBrush x:Key="Muted" Color="#8C8C96"/>
+    <SolidColorBrush x:Key="Field" Color="#1B1B20"/>
+    <SolidColorBrush x:Key="Line" Color="#2C2C33"/>
+    <Style TargetType="ToolTip">
+      <Setter Property="Background" Value="#1B1B20"/><Setter Property="Foreground" Value="#E8E8EC"/>
+      <Setter Property="BorderBrush" Value="#3A3A42"/><Setter Property="Padding" Value="10,8"/><Setter Property="MaxWidth" Value="420"/>
+      <Setter Property="ContentTemplate"><Setter.Value><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap"/></DataTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="8"/><Setter Property="MinWidth" Value="8"/><Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="ScrollBar">
+          <Track x:Name="PART_Track" IsDirectionReversed="True">
+            <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb">
+              <Border x:Name="T" Background="#34343C" CornerRadius="4" Margin="1,0"/>
+              <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="T" Property="Background" Value="#55555F"/></Trigger></ControlTemplate.Triggers>
+            </ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+          </Track>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Foreground" Value="#E8E8EC"/><Setter Property="Padding" Value="10,7"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="ComboBoxItem">
+          <Border x:Name="B" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="6"><ContentPresenter/></Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsSelected" Value="True"><Setter TargetName="B" Property="Background" Value="#3A1518"/></Trigger>
+            <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="B" Property="Background" Value="#2C2C34"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Foreground" Value="#E8E8EC"/><Setter Property="Height" Value="36"/><Setter Property="Width" Value="260"/>
+      <Setter Property="FontSize" Value="13"/><Setter Property="Cursor" Value="Hand"/><Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="ComboBox">
+          <Grid>
+            <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+              <ToggleButton.Template>
+                <ControlTemplate TargetType="ToggleButton">
+                  <Border x:Name="Bd" Background="#1B1B20" BorderBrush="#2C2C33" BorderThickness="1" CornerRadius="8">
+                    <Path HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0" Data="M0,0 L5,5 L10,0" Stroke="#8C8C96" StrokeThickness="1.6"/>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#ED1C24"/></Trigger>
+                    <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#ED1C24"/></Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </ToggleButton.Template>
+            </ToggleButton>
+            <ContentPresenter IsHitTestVisible="False" Margin="14,0,34,0" VerticalAlignment="Center" Content="{TemplateBinding SelectionBoxItem}"/>
+            <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+              <Border Background="#1B1B20" BorderBrush="#3A3A42" BorderThickness="1" CornerRadius="8" Margin="0,4,0,0" Padding="4"
+                      MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}">
+                <ScrollViewer MaxHeight="320" VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
+              </Border>
+            </Popup>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.35"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Foreground" Value="#E8E8EC"/><Setter Property="Background" Value="#1B1B20"/><Setter Property="BorderBrush" Value="#2C2C33"/>
+      <Setter Property="CaretBrush" Value="#E8E8EC"/><Setter Property="Height" Value="36"/><Setter Property="Padding" Value="10,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/><Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+          <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8">
+            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#ED1C24"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Nav" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="#9A9AA4"/><Setter Property="FontSize" Value="14"/><Setter Property="Margin" Value="0,2"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="RadioButton">
+          <Border x:Name="B" CornerRadius="9" Padding="16,11" Background="Transparent">
+            <Grid>
+              <Border x:Name="Bar" Width="3" HorizontalAlignment="Left" Margin="-16,2,0,2" Background="#ED1C24" CornerRadius="2" Visibility="Collapsed"/>
+              <ContentPresenter VerticalAlignment="Center"/>
+            </Grid>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="#17171B"/><Setter Property="Foreground" Value="#E8E8EC"/></Trigger>
+            <Trigger Property="IsChecked" Value="True"><Setter TargetName="B" Property="Background" Value="#1E1E24"/><Setter Property="Foreground" Value="White"/><Setter TargetName="Bar" Property="Visibility" Value="Visible"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Tool" TargetType="Button">
+      <Setter Property="Foreground" Value="#A8A8B2"/><Setter Property="FontSize" Value="12.5"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,1"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="B" CornerRadius="7" Padding="16,7" Background="Transparent"><ContentPresenter HorizontalAlignment="Left"/></Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="#17171B"/><Setter Property="Foreground" Value="White"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Ghost" TargetType="Button">
+      <Setter Property="Foreground" Value="#E8E8EC"/><Setter Property="FontSize" Value="12.5"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Height" Value="36"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="B" CornerRadius="8" Padding="14,0" Background="#1B1B20" BorderBrush="#2C2C33" BorderThickness="1">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="BorderBrush" Value="#ED1C24"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Chrome" TargetType="Button">
+      <Setter Property="Foreground" Value="#8C8C96"/><Setter Property="Width" Value="40"/><Setter Property="Height" Value="32"/><Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="B" CornerRadius="7" Background="Transparent"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="#26262C"/><Setter Property="Foreground" Value="White"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Play" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/><Setter Property="FontSize" Value="17"/><Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Width" Value="230"/><Setter Property="Height" Value="54"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="B" CornerRadius="12">
+            <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#FF3B42" Offset="0"/><GradientStop Color="#C4121A" Offset="1"/></LinearGradientBrush></Border.Background>
+            <Border.Effect><DropShadowEffect Color="#ED1C24" BlurRadius="22" ShadowDepth="0" Opacity="0.45"/></Border.Effect>
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.9"/></Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="B" Property="Opacity" Value="0.75"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+  </Window.Resources>
+
+  <Border CornerRadius="16" Background="#111114" BorderBrush="#26262C" BorderThickness="1">
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="250"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+
+      <!-- sidebar -->
+      <Border Grid.Column="0" Background="#0B0B0D" CornerRadius="16,0,0,16">
+        <DockPanel Margin="18,22,18,18">
+          <StackPanel DockPanel.Dock="Top">
+            <TextBlock Text="VIctory" FontSize="34" FontWeight="Bold" Margin="4,0,0,0">
+              <TextBlock.Foreground><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#FF4A50" Offset="0"/><GradientStop Color="#D0121A" Offset="1"/></LinearGradientBrush></TextBlock.Foreground>
+            </TextBlock>
+            <TextBlock x:Name="VersionText" Foreground="{StaticResource Muted}" FontSize="12" Margin="6,0,0,18"/>
+            <Border Background="#141418" CornerRadius="12" Padding="14,12" Margin="0,0,0,22" BorderBrush="#202026" BorderThickness="1">
+              <StackPanel>
+                <TextBlock Text="THIS PC" Foreground="#ED1C24" FontSize="10.5" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                <TextBlock x:Name="HwGpu" Foreground="{StaticResource Fg}" FontSize="12.5" TextWrapping="Wrap"/>
+                <TextBlock x:Name="HwCpu" Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                <TextBlock x:Name="HwWarn" Foreground="#F0B030" FontSize="11.5" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
+              </StackPanel>
+            </Border>
+            <RadioButton x:Name="NavGame" Style="{StaticResource Nav}" GroupName="nav" Content="Game" IsChecked="True"/>
+            <RadioButton x:Name="NavDisplay" Style="{StaticResource Nav}" GroupName="nav" Content="Display and upscaling"/>
+            <RadioButton x:Name="NavEngine" Style="{StaticResource Nav}" GroupName="nav" Content="Engine graphics"/>
+            <RadioButton x:Name="NavAdvanced" Style="{StaticResource Nav}" GroupName="nav" Content="Advanced"/>
+          </StackPanel>
+          <StackPanel DockPanel.Dock="Bottom" VerticalAlignment="Bottom">
+            <TextBlock Text="TOOLS" Foreground="#5E5E68" FontSize="10.5" FontWeight="SemiBold" Margin="16,0,0,6"/>
+            <Button x:Name="BtnWarm" Style="{StaticResource Tool}" Content="Warm shaders"/>
+            <Button x:Name="BtnFix" Style="{StaticResource Tool}" Content="Fix shaders"/>
+            <Button x:Name="BtnSave" Style="{StaticResource Tool}" Content="Import save"/>
+            <Button x:Name="BtnLogs" Style="{StaticResource Tool}" Content="Open logs"/>
+            <Button x:Name="BtnUpdates" Style="{StaticResource Tool}" Content="Check for updates"/>
+          </StackPanel>
+        </DockPanel>
+      </Border>
+
+      <!-- main -->
+      <Grid Grid.Column="1">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent" Height="44">
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,10,0">
+            <Button x:Name="BtnMin" Style="{StaticResource Chrome}" Content="&#x2014;"/>
+            <Button x:Name="BtnClose" Style="{StaticResource Chrome}" Content="&#x2715;"/>
+          </StackPanel>
+        </Grid>
+        <StackPanel Grid.Row="1" Margin="36,0,36,14">
+          <TextBlock x:Name="PageTitle" Foreground="White" FontSize="26" FontWeight="SemiBold"/>
+          <TextBlock x:Name="PageSub" Foreground="{StaticResource Muted}" FontSize="13" Margin="0,4,0,0"/>
+        </StackPanel>
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="36,0,30,10">
+          <Grid x:Name="Pages"/>
+        </ScrollViewer>
+        <Border Grid.Row="3" Background="#0E0E11" CornerRadius="0,0,16,0" BorderBrush="#1F1F25" BorderThickness="0,1,0,0" Padding="36,16">
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <StackPanel VerticalAlignment="Center">
+              <TextBlock Text="WHAT WILL RUN" Foreground="#5E5E68" FontSize="10.5" FontWeight="SemiBold"/>
+              <TextBlock x:Name="Summary" Foreground="{StaticResource Fg}" FontSize="13.5" TextWrapping="Wrap" Margin="0,4,20,0"/>
+            </StackPanel>
+            <Button x:Name="BtnPlay" Grid.Column="1" Style="{StaticResource Play}" Content="PLAY"/>
+          </Grid>
+        </Border>
+      </Grid>
+    </Grid>
+  </Border>
+</Window>
+'@
+$f = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+function UI($name) { $f.FindName($name) }
+$brush = { param($hex) [Windows.Media.BrushConverter]::new().ConvertFromString($hex) }
+
+(UI 'VersionText').Text = if ($Version) { "version $Version" } else { 'launcher' }
+(UI 'HwGpu').Text = "$($hw.Gpu)`n$($hw.Gen), $(if ($hw.VramGB) { "$($hw.VramGB) GB" } else { 'VRAM ?' })"
+(UI 'HwCpu').Text = "$($hw.Cpu)`n$($hw.Threads) threads, $($hw.RamGB) GB RAM"
+if ($hw.Warning) { (UI 'HwWarn').Text = $hw.Warning; (UI 'HwWarn').Visibility = 'Visible' }
+
+$boxes = @{}
+$pages = @{}
+$titles = @{
+    Game     = @('Game', 'Quality, console profile, frame rate and controls.')
+    Display  = @('Display and upscaling', 'Resolution, window, FSR and frame generation.')
+    Engine   = @('Engine graphics', "The title's own settings, patched at start. Stock = as the console; each change is checked byte for byte.")
+    Advanced = @('Advanced', 'Game folder, shader compilation and raw switches.')
+}
+foreach ($k in $titles.Keys) {
+    $p = New-Object Windows.Controls.StackPanel -Property @{ Visibility = 'Collapsed' }
+    [void](UI 'Pages').Children.Add($p); $pages[$k] = $p
+}
+$card = $null
+function New-Card($page, $heading) {
+    $b = New-Object Windows.Controls.Border -Property @{ Background = (& $brush '#16161A'); CornerRadius = 14; Padding = '22,10,22,10'; Margin = '0,0,0,16'; BorderBrush = (& $brush '#202026'); BorderThickness = 1 }
+    $st = New-Object Windows.Controls.StackPanel
+    $h = New-Object Windows.Controls.TextBlock -Property @{ Text = $heading.ToUpper(); Foreground = (& $brush '#ED1C24'); FontSize = 11; FontWeight = 'SemiBold'; Margin = '0,8,0,4' }
+    [void]$st.Children.Add($h); $b.Child = $st; [void]$pages[$page].Children.Add($b)
+    $script:card = $st
 }
 function Add-Row($label, $key, $items) {
-    $l = New-Object Windows.Forms.Label -Property @{ Text = $label; Location = "22,$($script:y + 3)"; Size = '150,24' }
-    $c = New-Object Windows.Forms.ComboBox -Property @{ DropDownStyle = 'DropDownList'; Location = "180,$script:y"; Size = '300,26'; BackColor = $Panel; ForeColor = $Text; FlatStyle = 'Flat' }
-    $c.Items.AddRange($items); $c.SelectedItem = $s[$key]
+    $g = New-Object Windows.Controls.Grid -Property @{ Margin = '0,8,0,8' }
+    $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = New-Object Windows.GridLength(1, 'Star')
+    $c2 = New-Object Windows.Controls.ColumnDefinition; $c2.Width = [Windows.GridLength]::Auto
+    $g.ColumnDefinitions.Add($c1); $g.ColumnDefinitions.Add($c2)
+    $left = New-Object Windows.Controls.StackPanel -Property @{ VerticalAlignment = 'Center'; Margin = '0,0,24,0' }
+    [void]$left.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $label; Foreground = (& $brush '#E8E8EC'); FontSize = 14 }))
+    if ($help[$key]) {
+        $line = ($help[$key] -split "`n")[0]
+        [void]$left.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $line; Foreground = (& $brush '#7E7E88'); FontSize = 12; TextWrapping = 'Wrap'; Margin = '0,2,0,0'; TextTrimming = 'CharacterEllipsis'; MaxHeight = 34 }))
+        $g.ToolTip = $help[$key]
+    }
+    $c = New-Object Windows.Controls.ComboBox
+    foreach ($i in $items) { [void]$c.Items.Add($i) }
+    $c.SelectedItem = $s[$key]
     if ($c.SelectedIndex -lt 0) {
         $base = "$($s[$key])" -replace ' \(.*$', ''
         $same = @($items | Where-Object { ($_ -replace ' \(.*$', '') -eq $base })
         if ($same) { $c.SelectedItem = $same[0] } else { $c.SelectedIndex = 0 }
     }
-    if ($help[$key]) { $tips.SetToolTip($l, $help[$key]); $tips.SetToolTip($c, $help[$key]); $l.Text += ' (?)' }
-    $f.Controls.AddRange(@($l, $c)); $script:boxes[$key] = $c; $script:y += 36
+    [Windows.Controls.Grid]::SetColumn($c, 1)
+    [void]$g.Children.Add($left); [void]$g.Children.Add($c)
+    if ($script:card.Children.Count -gt 1) {
+        [void]$script:card.Children.Add((New-Object Windows.Controls.Border -Property @{ Height = 1; Background = (& $brush '#202026') }))
+    }
+    [void]$script:card.Children.Add($g)
+    $script:boxes[$key] = $c
 }
+$help.SkipIntro = 'Fast-forwards the startup videos. In-game cutscenes are unaffected.'
+
+# --- Game
+New-Card 'Game' 'Preset'
 Add-Row 'Quality' 'Quality' @('Auto', 'High', 'Medium', 'Low')
-Add-Row 'Resolution' 'Resolution' @('Auto', '1080p', '1440p', '4K')
 Add-Row 'Console profile' 'Console' @('Auto', 'Series S', 'Series X (heavier)')
 if ($s.Console -like 'Series X*') { $boxes.Console.SelectedItem = 'Series X (heavier)' }
+Add-Row 'Performance mode' 'Performance' @('Off', 'On')
+New-Card 'Game' 'Frame rate'
 Add-Row 'Frame rate' 'FrameRate' @('Locked 30', 'Uncapped (unstable)')
+New-Card 'Game' 'Controls and startup'
+Add-Row 'Mouse and keyboard' 'Mouse' @('On', 'Off')
+Add-Row 'Mouse sensitivity' 'MouseSens' @('Default', '1.0', '1.5', '3.0', '4.0')
+Add-Row 'Skip intro movie' 'SkipIntro' @('On', 'Off')
+
+# --- Display
+New-Card 'Display' 'Screen'
+Add-Row 'Resolution' 'Resolution' @('Auto', '1080p', '1440p', '4K')
+Add-Row 'Window' 'Window' @('Borderless', 'Windowed')
+Add-Row 'Ultrawide' 'Ultrawide' @('Off', 'On')
+Add-Row 'Performance overlay (F3)' 'Overlay' @('Off', 'On')
+New-Card 'Display' 'Upscaling'
 if ($s.Upscaler -like 'FSR 4*') { $s.Upscaler = 'FSR 4' }
 Add-Row 'Upscaler' 'Upscaler' @('Auto', 'FSR 4', 'FSR 3', 'Off')
 Add-Row 'Upscale quality' 'UpscaleQuality' @('Performance', 'Balanced', 'Quality')
 Add-Row 'Frame generation' 'FrameGen' @('Off', 'Auto (newest for this card)', 'FSR 3 FG', 'FSR 4 FG')
 Add-Row 'Ray tracing' 'RayTracing' @('Off', 'Software')
-Add-Row 'Window' 'Window' @('Borderless', 'Windowed')
-Add-Row 'Ultrawide' 'Ultrawide' @('Off', 'On')
-Add-Row 'F3 overlay at start' 'Overlay' @('Off', 'On')
-Add-Row 'Mouse and keyboard' 'Mouse' @('On', 'Off')
-Add-Row 'Performance mode' 'Performance' @('Off', 'On')
+
+# --- Engine graphics
+New-Card 'Engine' 'Shadows'
+Add-Row 'Shadow resolution' 'ShadowRes' @('Stock', '2048 (high)', '1536 (medium)', '1280 (low)', '1024 (lowest)')
+Add-Row 'Shadow cascades' 'Cascades' @('Stock (4)', '3', '2 (more fps)', '1 (most fps)')
+Add-Row 'Shadow distance' 'ShadowDist' @('Stock', 'Short (more fps)')
+Add-Row 'Small shadows' 'SmallShadows' @('Stock', 'Off')
+New-Card 'Engine' 'World and detail'
 Add-Row 'Detail distance' 'Detail' @('Stock', 'Reduced (more fps)', 'Low (most fps)')
+Add-Row 'World distance' 'WorldDist' @('Stock', '75 %', '50 % (most fps)')
+Add-Row 'Vehicle detail' 'VehicleDetail' @('Stock', 'Reduced', 'Low')
+Add-Row 'Trees' 'Trees' @('Stock', 'Low', 'Med', 'High', 'Ultra')
+Add-Row 'Foliage' 'Foliage' @('Stock', 'Low')
+Add-Row 'Tessellation' 'Tessellation' @('Stock', 'Low')
+Add-Row 'Volumetrics' 'Volumetric' @('Stock', 'Low', 'Med', 'High', 'Ultra')
+New-Card 'Engine' 'Memory'
+Add-Row 'Texture size max' 'TextureMax' @('Auto', '512', '1024', '2048')
+Add-Row 'Streaming pool' 'StreamPool' @('Stock', '3072 MB', '2048 MB (least memory)')
+$engineKeys = 'ShadowRes', 'Cascades', 'ShadowDist', 'SmallShadows', 'Detail', 'WorldDist', 'VehicleDetail', 'Trees', 'Foliage', 'Tessellation', 'Volumetric', 'TextureMax', 'StreamPool'
+$reset = New-Object Windows.Controls.Button -Property @{ Content = 'Reset engine graphics to Stock'; Style = $f.FindResource('Ghost'); HorizontalAlignment = 'Left'; Margin = '0,0,0,16' }
+$reset.Add_Click({ foreach ($k in $engineKeys) { $boxes[$k].SelectedIndex = 0 } })
+[void]$pages.Engine.Children.Add($reset)
+
+# --- Advanced
+New-Card 'Advanced' 'Shaders'
 Add-Row 'Compile shaders first' 'Precompile' @('On', 'Off')
-
-$skipIntro = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Skip intro movie'; Location = "22,$y"; Size = '458,26'; ForeColor = $Text; Checked = ($s.SkipIntro -eq 'On') }
-$tips.SetToolTip($skipIntro, 'Fast-forwards startup videos before gameplay. In-game cutscenes are unaffected.')
-$f.Controls.Add($skipIntro); $y += 36
-
-$gl = New-Object Windows.Forms.Label -Property @{ Text = 'Game folder'; Location = "22,$($y + 3)"; Size = '150,24' }
-$gt = New-Object Windows.Forms.TextBox -Property @{ Text = $s.GameDir; Location = "180,$y"; Size = '230,26'; BackColor = $Panel; ForeColor = $Text; BorderStyle = 'FixedSingle' }
-$gb = New-Object Windows.Forms.Button -Property @{ Text = '...'; Location = "415,$($y - 1)"; Size = '65,28'; FlatStyle = 'Flat'; BackColor = $Panel }
+New-Card 'Advanced' 'Game folder'
+$gdock = New-Object Windows.Controls.DockPanel -Property @{ Margin = '0,8,0,10' }
+$gb = New-Object Windows.Controls.Button -Property @{ Content = 'Browse'; Style = $f.FindResource('Ghost'); Margin = '10,0,0,0'; Width = 96 }
+[Windows.Controls.DockPanel]::SetDock($gb, 'Right')
+$gt = New-Object Windows.Controls.TextBox -Property @{ Text = $s.GameDir }
+[void]$gdock.Children.Add($gb); [void]$gdock.Children.Add($gt); [void]$card.Children.Add($gdock)
 $gb.Add_Click({ $d = New-Object Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $gt.Text = $d.SelectedPath } })
-$f.Controls.AddRange(@($gl, $gt, $gb)); $y += 36
-$xl = New-Object Windows.Forms.Label -Property @{ Text = 'Advanced switches'; Location = "22,$($y + 3)"; Size = '150,24' }
-$xt = New-Object Windows.Forms.TextBox -Property @{ Text = $s.Extra; Location = "180,$y"; Size = '300,26'; BackColor = $Panel; ForeColor = $Text; BorderStyle = 'FixedSingle' }
-$f.Controls.AddRange(@($xl, $xt)); $y += 44
+New-Card 'Advanced' 'Advanced switches'
+[void]$card.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = "KEY=value pairs separated by ';'. They win over everything above."; Foreground = (& $brush '#7E7E88'); FontSize = 12; Margin = '0,2,0,8' }))
+$xt = New-Object Windows.Controls.TextBox -Property @{ Text = $s.Extra; Margin = '0,0,0,10' }
+[void]$card.Children.Add($xt)
 
-$tierl = New-Object Windows.Forms.Label -Property @{ Location = "22,$y"; Size = '460,22'; ForeColor = $Muted }
-$f.Controls.Add($tierl); $y += 30
-# Read-Form only updates $s; victory.ini is written on Play, Warm Shaders and close.
+# --- navigation
+$nav = @{ NavGame = 'Game'; NavDisplay = 'Display'; NavEngine = 'Engine'; NavAdvanced = 'Advanced' }
+function Show-Page($key) {
+    foreach ($k in $pages.Keys) { $pages[$k].Visibility = if ($k -eq $key) { 'Visible' } else { 'Collapsed' } }
+    (UI 'PageTitle').Text = $titles[$key][0]; (UI 'PageSub').Text = $titles[$key][1]
+}
+foreach ($n in $nav.Keys) { $page = $nav[$n]; (UI $n).Add_Checked({ Show-Page $page }.GetNewClosure()) }
+Show-Page 'Game'
+
+# Read-Form only updates $s; victory.ini is written on Play, Warm shaders and close.
 function Read-Form {
     foreach ($k in $boxes.Keys) { $s[$k] = [string]$boxes[$k].SelectedItem }
-    $s.SkipIntro = if ($skipIntro.Checked) { 'On' } else { 'Off' }
     $s.GameDir = $gt.Text.Trim(); $s.Extra = $xt.Text.Trim()
 }
 function Show-Tier {
     Read-Form
     $t = Get-Tier $hw $s
-    $tierl.Text = 'This PC: ' + $t.Summary
+    (UI 'Summary').Text = $t.Summary
     # Upscale quality is the PC FSR's to 4K, Series X only: on Series S the game picks 720p for 1080p itself.
-    $boxes.UpscaleQuality.Enabled = ($t.Console -eq 'series-x')
+    $boxes.UpscaleQuality.IsEnabled = ($t.Console -eq 'series-x')
 }
-foreach ($c in $boxes.Values) { $c.Add_SelectedIndexChanged({ Show-Tier }) }
+foreach ($c in $boxes.Values) { $c.Add_SelectionChanged({ Show-Tier }) }
 
-$play = New-Object Windows.Forms.Button -Property @{ Text = 'PLAY'; Location = "22,$y"; Size = '458,48'; FlatStyle = 'Flat'; BackColor = $Red; ForeColor = 'White'; Font = New-Object Drawing.Font('Segoe UI Semibold', 14) }
-$play.FlatAppearance.BorderSize = 0
-$play.Add_Click({ Read-Form; Save-Settings $s; Start-Game $s $hw })
-$f.Controls.Add($play); $y += 58
-$btns = @(
-    @('Warm Shaders', { Read-Form; Save-Settings $s; Start-Warm $s $hw }), @('Fix Shaders', { Reset-Shaders }), @('Import Save', { Import-Save }),
-    @('Logs', { New-Item -ItemType Directory -Force "$Root\logs" | Out-Null; Start-Process "$Root\logs" }), @('Updates', { Check-Update })
-)
-$x = 22
-foreach ($b in $btns) {
-    $bt = New-Object Windows.Forms.Button -Property @{ Text = $b[0]; Location = "$x,$y"; Size = '88,32'; FlatStyle = 'Flat'; BackColor = $Panel; ForeColor = $Text; Font = New-Object Drawing.Font('Segoe UI', 8.5) }
-    $bt.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(70, 22, 26)
-    $bt.Add_Click($b[1]); $f.Controls.Add($bt); $x += 92
-}
-$f.Add_FormClosing({ try { Read-Form; Save-Settings $s } catch { } })
+(UI 'TitleBar').Add_MouseLeftButtonDown({ $f.DragMove() })
+(UI 'BtnMin').Add_Click({ $f.WindowState = 'Minimized' })
+(UI 'BtnClose').Add_Click({ $f.Close() })
+(UI 'BtnPlay').Add_Click({ Read-Form; Save-Settings $s; Start-Game $s $hw })
+(UI 'BtnWarm').Add_Click({ Read-Form; Save-Settings $s; Start-Warm $s $hw })
+(UI 'BtnFix').Add_Click({ Reset-Shaders })
+(UI 'BtnSave').Add_Click({ Import-Save })
+(UI 'BtnLogs').Add_Click({ New-Item -ItemType Directory -Force "$Root\logs" | Out-Null; Start-Process "$Root\logs" })
+(UI 'BtnUpdates').Add_Click({ Check-Update })
+$f.Add_Closing({ try { Read-Form; Save-Settings $s } catch { } })
 Show-Tier
-# Tall enough for every row and the buttons (the list of options grew past the old fixed height).
-$f.ClientSize = New-Object Drawing.Size($f.ClientSize.Width, ($y + 32 + 16))
-# Small or scaled screens: never taller than the screen (it scrolls instead), and on screen.
-$work = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-if ($f.Height -gt $work.Height) { $f.AutoScroll = $true; $f.Height = $work.Height; $f.Width += 20 }
-$f.StartPosition = 'Manual'
-$f.Location = New-Object Drawing.Point(($work.X + [math]::Max(0, ($work.Width - $f.Width) / 2)), ($work.Y + [math]::Max(0, ($work.Height - $f.Height) / 2)))
-[void]$f.ShowDialog()
+# Small or scaled screens: never taller than the work area (the settings scroll).
+$work = [Windows.SystemParameters]::WorkArea
+if ($f.Height -gt $work.Height) { $f.Height = $work.Height }
+# An application loop, not ShowDialog: Start-Game hides and shows the window around shader warming,
+# and hiding a modal WPF window would end its dialog (and the launcher with it).
+$app = New-Object Windows.Application -Property @{ ShutdownMode = 'OnMainWindowClose' }
+[void]$app.Run($f)
 [Environment]::Exit(0)   # also ends the -NoExit console the .cmd opened
 } catch {
     [void][Windows.Forms.MessageBox]::Show("The launcher hit an error:`n`n$($_.Exception.Message)`n`n$($_.InvocationInfo.PositionMessage)", 'VIctory', 'OK', 'Error')
