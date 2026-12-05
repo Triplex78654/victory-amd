@@ -100,6 +100,10 @@ $Base = [ordered]@{
     VICTORY_PORT_CONSTANTS = 1; VICTORY_PORT_ALL = 1; VICTORY_CARD_BUFFERS_MIN_MB = 1; VICTORY_WINDOW_KB = 512
     # Constant views read in place, not copied into each list's scratch (less shared memory).
     VICTORY_PORT_CBV = 1
+    # Texture queue counted for the panel every 16th frame only (A/B 2026-12-05: about +3.5% fps).
+    VICTORY_TEXTURE_CENSUS_SKIP = 1
+    # The 4 GiB physical allocation as 256 MB sections: Windows' large-page rebuild walks far fewer views (A/B 2026-12-05: +5-8% fps, near no frames over 100 ms).
+    VICTORY_PHYSICAL_CHUNK_MB = 256
     VICTORY_FSR_4K = 'performance'; VICTORY_FILL_TITLE = 2
     # mimalloc gives freed memory back at once instead of holding it: steadier frames, lower peak RAM.
     MIMALLOC_PURGE_DELAY = 0; MIMALLOC_ARENA_EAGER_COMMIT = 0
@@ -141,7 +145,9 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # kernel time -0.1 to -0.4 core, ~0.5 GB more RAM, same fps (2026-12-02).
     if ($hw.RamGB -ge 24) { $e.MIMALLOC_PURGE_DELAY = 1000 }
     $e.VICTORY_LIST_IDLE_TRIM_S = 30
-    $e.VICTORY_LATE_WAIT_LISTS = 128; $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 96
+    # 256 lists in the air on 24 GB+ PCs: no submit-thread wait (was 2-10 ms/frame at 128), fps same or +3% (2026-12-04).
+    if ($hw.RamGB -ge 24) { $e.VICTORY_LATE_WAIT_LISTS = 256 } else { $e.VICTORY_LATE_WAIT_LISTS = 128 }
+    $e.VICTORY_SNAPSHOT_POOL = 24; $e.VICTORY_STAGING_MAX_MB = 96
     $e.VICTORY_STAGING_IDLE_MS = 1000; $e.VICTORY_WINDOW_IDLE_MS = 2000
     # Copies of title memory in the card's memory nothing read for 30 s go (they were kept ten minutes): beach
     # save, RX 9070 XT, VRAM 11.7-11.8 -> 11.1 GB and 0.3 GB less RAM, fps the same (2 runs).
@@ -150,6 +156,8 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
     # Upload spares stay 128 MB: at 8/24 MB every frame made its upload memory anew (~330 buffers a
     # second, GBs zeroed), which cost p10 fps and slow frames and raised peak RAM, not lowered it.
     $e.VICTORY_SEND_SPARE_MB = 128; $e.VICTORY_SCRATCH_SPARE_MB = 128
+    # The hair-shadow shader crashes the RDNA4 driver only: other cards draw it (RDNA2 run 2026-12-05 131501, no crash).
+    if ($hw.Gen -ne 'RDNA4') { $e.Remove('VICTORY_SKIP_PIPELINES') }
     # CPU: worker threads by core count (6-core parts keep 2 pipeline workers, the game needs the rest).
     $t = $hw.Threads
     $e.VICTORY_PIPELINE_WORKERS = [math]::Max(2, [math]::Min(6, [int]($t / 4)))
@@ -676,6 +684,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
       <Border Grid.Column="0" Background="#0B0B0D" CornerRadius="16,0,0,16">
         <DockPanel Margin="18,22,18,18">
           <StackPanel DockPanel.Dock="Top">
+            <Image x:Name="Logo" MaxHeight="120" Stretch="Uniform" HorizontalAlignment="Left" Margin="4,0,0,10" Visibility="Collapsed"/>
             <TextBlock Text="VIctory" FontSize="34" FontWeight="Bold" Margin="4,0,0,0">
               <TextBlock.Foreground><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#FF4A50" Offset="0"/><GradientStop Color="#D0121A" Offset="1"/></LinearGradientBrush></TextBlock.Foreground>
             </TextBlock>
@@ -739,7 +748,14 @@ $f = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xam
 function UI($name) { $f.FindName($name) }
 $brush = { param($hex) [Windows.Media.BrushConverter]::new().ConvertFromString($hex) }
 
-(UI 'VersionText').Text = if ($Version) { "version $Version" } else { 'launcher' }
+# Optional picture of your own beside the launcher (logo.png); not shipped.
+$logo = Join-Path $Root 'logo.png'
+if (Test-Path -LiteralPath $logo) {
+    $bmp = New-Object System.Windows.Media.Imaging.BitmapImage
+    $bmp.BeginInit(); $bmp.CacheOption = 'OnLoad'; $bmp.UriSource = [Uri]$logo; $bmp.EndInit()
+    (UI 'Logo').Source = $bmp; (UI 'Logo').Visibility = 'Visible'
+}
+(UI 'VersionText').Text =if ($Version) { "version $Version" } else { 'launcher' }
 (UI 'HwGpu').Text = "$($hw.Gpu)`n$($hw.Gen), $(if ($hw.VramGB) { "$($hw.VramGB) GB" } else { 'VRAM ?' })"
 (UI 'HwCpu').Text = "$($hw.Cpu)`n$($hw.Threads) threads, $($hw.RamGB) GB RAM"
 if ($hw.Warning) { (UI 'HwWarn').Text = $hw.Warning; (UI 'HwWarn').Visibility = 'Visible' }
