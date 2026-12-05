@@ -1146,6 +1146,11 @@ fn tabled_out() -> bool {
 /// Whether the queue keeps a due index so a pass visits only the slots
 /// due at the frame instead of walking every slot it holds
 /// (`VICTORY_TEXTURE_DUE_CURSOR=1`; off: the walk, as before).
+fn census_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CENSUS_SKIP").is_some_and(|v| v == "1"))
+}
+
 fn due_cursor() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_DUE_CURSOR").is_some_and(|v| v == "1"))
@@ -2289,10 +2294,15 @@ impl HostHeap {
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+    /// The counts walk every slot of the queue under its lock (some
+    /// 17,000, with every writer of a slot waiting): for the panel and the
+    /// log only, so every 16th frame is enough (`VICTORY_TEXTURE_CENSUS_SKIP=1`;
+    /// `None` on the other frames).
+    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Option<[u64; 5]>) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-            (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
+            let census = (!census_skip() || frame % 16 == 0).then(|| textures.census(frame));
+            (if max == 0 { Due::default() } else { textures.all_due(frame) }, census)
         };
         (TextureQueue::in_order(due, max), census)
     }
