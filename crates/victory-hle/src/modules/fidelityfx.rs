@@ -632,6 +632,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: an upscaling, by its type.
     let mut dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
+    sharpen(&mut dispatch.settings);
     if context.is_null() {
         once!(warn, "FidelityFX dispatch arrived without a context");
         return PARAMETER;
@@ -819,6 +820,24 @@ fn record_dispatch(
     code
 }
 
+/// `VICTORY_FSR_SHARPNESS=<0..1>`: the upscaler's own sharpening (RCAS) on,
+/// at that strength, whatever the title asked (`settings` 0 and 1 are
+/// `enableSharpening` and `sharpness`). Unset: the title's choice.
+fn sharpen(settings: &mut [u32; 10]) {
+    static FORCED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| {
+        std::env::var("VICTORY_FSR_SHARPNESS").ok()?.trim().parse::<f32>().ok().map(|v| v.clamp(0.0, 1.0))
+    });
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(title_on = settings[0] & 0xff != 0, title_sharpness = f32::from_bits(settings[1]), ?forced, "FidelityFX: sharpening");
+    });
+    if let Some(v) = forced {
+        settings[0] = u32::from(v > 0.0);
+        settings[1] = v.to_bits();
+    }
+}
+
 /// What frame generation needs of an upscaling: `settings` in the order of
 /// `ffxDispatchDescUpscale` after the sizes (sharpening, sharpness, frame
 /// time, pre-exposure, reset, camera near/far/fov/scale, flags) and its
@@ -856,6 +875,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharpening_left_alone_without_the_switch() {
+        let mut settings = [0u32; 10];
+        settings[1] = 0.25f32.to_bits();
+        if std::env::var_os("VICTORY_FSR_SHARPNESS").is_none() {
+            sharpen(&mut settings);
+            assert_eq!((settings[0], f32::from_bits(settings[1])), (0, 0.25));
+        }
+    }
 
     #[test]
     fn validates_logical_rectangles_against_the_current_context() {
