@@ -858,7 +858,9 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     let vram = s.vram_local.map_or_else(|| "N/A".to_owned(), |(u, b)| format!("{:.1}/{:.1} GB", gib(u), gib(b)));
     row(&mut c, &mut y, "VRAM", &vram, alert(over));
     row(&mut c, &mut y, "SHARED", &format!("{} GB", display_gib(s.vram_shared)), alert(s.vram_shared.is_some_and(|n| n > 1 << 30)));
-    row(&mut c, &mut y, "TEX WAIT", &format!("{}", s.tex_waiting), alert(s.tex_waiting > 0));
+    // Textures ready to go up now (most of the queue waits for the title to stream their memory in:
+    // that is the title's pace, not ours). Red when more are due than a pass takes (4096).
+    row(&mut c, &mut y, "TEX DUE", &format!("{}", s.tex_waiting), alert(s.tex_waiting > 4096));
     rule(&mut c, &mut y);
 
     row(&mut c, &mut y, "CPU PC", &format!("{:.0}%", s.cpu_pct), alert(s.cpu_pct > 90.0));
@@ -1281,7 +1283,7 @@ impl Panel {
             sys_ram_total_gb: gib(sys_total),
             sys_commit_gb: gib(sys_commit),
             history_ms: self.history.iter().copied().collect(),
-            tex_waiting: crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
+            tex_waiting: crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
             engine: engine_status(),
             trend: {
                 if self.trend.len() == HISTORY {
