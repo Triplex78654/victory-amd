@@ -240,6 +240,9 @@ function Get-Tier($hw, $s, [bool]$NoMod = $false) {
         'Uncapped (unstable)'    { $e.VICTORY_FRAME_INTERVAL_MS = 16.667; $e.VICTORY_FIDELITYFX_FRAMEGEN = 0; $e.VICTORY_VSYNC = 0; $e.VICTORY_ALLOW_TEARING = 1 }
     }
     $e.VICTORY_FIDELITYFX_FRAMEGEN = switch ($fg) { 'FSR 3 FG' { 1 } 'FSR 4 FG' { 4 } default { 0 } }
+    # AMD Anti-Lag 2 without frame generation (it needs the SDK's frame signals there): less delay from a key to
+    # the screen, same fps (RDNA2 A/B 2026-12-05); nothing happens on a card or driver without it.
+    if ($fg -eq 'Off' -and $hw.Gpu -match 'AMD|Radeon') { $e.VICTORY_ANTILAG2 = 1 }
     switch ($s.RayTracing) { 'Software' { $e.VICTORY_BVH_BUILDER = 1 } }
     $e.VICTORY_WINDOW_MODE = if ($s.Window -eq 'Borderless') { 'borderless' } else { 'windowed' }
     if ($s.Mouse -eq 'Off') { $e.VICTORY_KBM_PC = 0 }
