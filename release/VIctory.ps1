@@ -104,6 +104,8 @@ $Base = [ordered]@{
     VICTORY_TEXTURE_CENSUS_SKIP = 1
     # The 4 GiB physical allocation as 256 MB sections: Windows' large-page rebuild walks far fewer views (A/B 2026-12-05: +5-8% fps, near no frames over 100 ms).
     VICTORY_PHYSICAL_CHUNK_MB = 256
+    # The upscaler's own sharpening (RCAS) at 0.8: the title asks for none and the picture is soft at 1080p (shots 2026-12-05, fps the same).
+    VICTORY_FSR_SHARPNESS = 0.8
     VICTORY_FSR_4K = 'performance'; VICTORY_FILL_TITLE = 2
     # mimalloc gives freed memory back at once instead of holding it: steadier frames, lower peak RAM.
     MIMALLOC_PURGE_DELAY = 0; MIMALLOC_ARENA_EAGER_COMMIT = 0
