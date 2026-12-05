@@ -733,40 +733,46 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    let Some((handle, backing)) = create_physical_section(size) else {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
-    };
-    let file_backed = backing.is_some();
+    let mut sections = Vec::new();
+    for (start, len) in chunks(n, chunk_pages()) {
+        let Some((handle, backing)) = create_physical_section(len * PAGE) else {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        let file_backed = backing.is_some();
+        // For the GPU side's in-place census: file-backed mappings have storage.
+        victory_gpu::title_memory_section(handle as usize, (len * PAGE) as u64, on_wine() || file_backed);
+        TITLE_PHYSICAL_BYTES.fetch_add(len * PAGE, Ordering::Relaxed);
+        let section = Arc::new(Section {
+            handle,
+            pages: len,
+            window: std::sync::OnceLock::new(),
+            committed: (0..len.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            backing,
+        });
+        sections.push((start, section));
+    }
     tracing::info!(
         n,
         mb = size >> 20,
         flags = format_args!("{flags:#x}"),
-        file_backed,
+        sections = sections.len(),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: file-backed mappings have storage.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine() || file_backed);
-    TITLE_PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-        backing,
-    });
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    for (start, section) in &sections {
+        for index in 0..section.pages {
+            let slice = Slice {
+                section: section.clone(),
+                index,
+            };
+            table.pages.insert(first + (start + index) * FRAMES, slice);
+        }
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -776,6 +782,30 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     1
+}
+
+/// Pages per section for a big allocation (`VICTORY_PHYSICAL_CHUNK_MB`,
+/// off unless set; only allocations of more than 1 GiB are split).
+///
+/// When Windows rebuilds its large pages it moves pages of ours, and for each
+/// one it walks every view of that page's section, holding our address-space
+/// lock: with the 4 GiB allocation as one section of ~100,000 one-page
+/// views, its two workers ran all the time and held our mapping and faults.
+/// Smaller sections, fewer views to walk per page.
+fn chunk_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_PHYSICAL_CHUNK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) * MIB / PAGE
+    });
+    *PAGES
+}
+
+/// `n` pages as (first, count) runs of `chunk` pages; one run if `chunk` is
+/// 0 or `n` is 1 GiB or less.
+fn chunks(n: usize, chunk: usize) -> Vec<(usize, usize)> {
+    if chunk == 0 || n * PAGE <= 1 << 30 {
+        return vec![(0, n)];
+    }
+    (0..n).step_by(chunk).map(|s| (s, chunk.min(n - s))).collect()
 }
 
 /// Returns true if `dir`'s drive is backed by an NVMe storage bus
@@ -2424,6 +2454,17 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn big_allocations_split_into_chunks() {
+        let big = (4 << 30) / PAGE + 3;
+        assert_eq!(chunks(big, 0), vec![(0, big)]);
+        assert_eq!(chunks(100, 16), vec![(0, 100)]);
+        let parts = chunks(big, 4096);
+        assert_eq!(parts.len(), big.div_ceil(4096));
+        assert_eq!(parts.last(), Some(&(big - 3, 3)));
+        assert!(parts.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0));
     }
 
     #[test]
