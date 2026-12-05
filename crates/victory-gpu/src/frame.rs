@@ -200,6 +200,11 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
+    // Anti-Lag 2 (`VICTORY_ANTILAG2=1`): the driver's hold, at the start of the title's frame, before it reads input.
+    #[cfg(windows)]
+    if origin {
+        crate::antilag::frame_start();
+    }
     let hr = if wait > limit {
         if !limit.is_zero() {
             sleep_precise(limit);

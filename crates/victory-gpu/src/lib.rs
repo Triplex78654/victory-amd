@@ -52,6 +52,8 @@ pub mod device;
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
+#[cfg(windows)]
+mod antilag;
 pub mod external;
 pub mod fence;
 pub mod frame;
