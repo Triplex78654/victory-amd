@@ -48,7 +48,7 @@ const PINK: [u8; 3] = [240, 90, 160];
 const BAR_BG: [u8; 3] = [38, 38, 42];
 const WHITE: [u8; 3] = [236, 236, 238];
 const MUTED: [u8; 3] = [150, 150, 156];
-/// AMD red marks the good state (was green); slower frames darker red, spikes gray.
+/// Red marks what needs a look (good values are cyan); slower frames darker red.
 const YELLOW: [u8; 3] = [196, 62, 66];
 const ORANGE: [u8; 3] = [140, 46, 50];
 
@@ -222,6 +222,98 @@ fn encode(format: DXGI_FORMAT, [r, g, b]: [u8; 3], dst: &mut [u8]) {
     }
 }
 
+/// A smooth font drawn once by Windows (antialiased grey, no ClearType
+/// colour fringes): per printable ASCII character its advance and a
+/// `cell` x `h` coverage picture; `cap_top` is the first row of a capital.
+struct Font {
+    cell: u32,
+    h: u32,
+    cap_top: u32,
+    glyphs: Vec<(u32, Vec<u8>)>,
+}
+
+impl Font {
+    fn glyph(&self, ch: u8) -> Option<(u32, &[u8])> {
+        let (advance, cover) = self.glyphs.get(usize::from(ch.checked_sub(b' ')?))?;
+        Some((*advance, cover))
+    }
+
+    fn width(&self, text: &str) -> u32 {
+        text.bytes().filter_map(|ch| self.glyph(ch)).map(|(a, _)| a).sum()
+    }
+
+    /// `height` pixels from ascent to descent; `None` if Windows will not draw it.
+    fn new(face: &str, height: i32, weight: i32) -> Option<Font> {
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::core::PCWSTR;
+        let face: Vec<u16> = face.encode_utf16().chain([0]).collect();
+        let cell = height as u32 * 2;
+        let h = height as u32 + 2;
+        // SAFETY: plain GDI calls on objects made and freed here; the DIB's
+        // bits are read only after GdiFlush, within its size.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = cell as i32;
+            info.bmiHeader.biHeight = -(h as i32);
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = std::ptr::null_mut();
+            let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            let font = CreateFontW(
+                -height, 0, 0, 0, weight, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                0, PCWSTR(face.as_ptr()),
+            );
+            let old_bitmap = SelectObject(dc, bitmap.into());
+            let old_font = SelectObject(dc, font.into());
+            SetTextColor(dc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+            SetBkMode(dc, TRANSPARENT);
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (cell * h) as usize);
+            let mut glyphs = Vec::with_capacity(95);
+            for ch in b' '..=b'~' {
+                pixels.fill(0);
+                let text = [u16::from(ch)];
+                let _ = TextOutW(dc, 0, 0, &text);
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+                let _ = GdiFlush();
+                glyphs.push((size.cx.max(0) as u32, pixels.iter().map(|p| (p & 0xFF) as u8).collect::<Vec<u8>>()));
+            }
+            SelectObject(dc, old_font);
+            SelectObject(dc, old_bitmap);
+            let _ = DeleteObject(font.into());
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            let (_, capital) = &glyphs[usize::from(b'H' - b' ')];
+            let cap_top = (0..h).find(|&r| capital[(r * cell) as usize..((r + 1) * cell) as usize].iter().any(|&a| a > 64))?;
+            Some(Font { cell, h, cap_top, glyphs })
+        }
+    }
+}
+
+/// The panel's smooth font for dot size `px` (2: the rows, 1: small type),
+/// or `None` to keep the dot font.
+fn smooth(px: u32) -> Option<&'static Font> {
+    static FONTS: OnceLock<[Option<Font>; 2]> = OnceLock::new();
+    // A rounded, slightly narrow sans every Windows 10 and 11 has.
+    let fonts = FONTS.get_or_init(|| [Font::new("Bahnschrift", 12, 400), Font::new("Bahnschrift", 17, 600)]);
+    fonts.get(usize::from(px >= 2))?.as_ref()
+}
+
+/// How wide `text` is drawn at dot size `px`.
+fn text_width(px: u32, text: &str) -> u32 {
+    smooth(px).map_or(text.len() as u32 * (GLYPH.0 + 1) * px, |f| f.width(text))
+}
+
 /// Simple RGB software canvas in logical coordinates (`BASE_W x BASE_H`).
 struct Canvas {
     w: usize,
@@ -252,9 +344,39 @@ impl Canvas {
         self.rect(x + w - 1, y, 1, h, color);
     }
 
-    /// Draws `text` at `(x, y)` with integer glyph pixel size `px` (`2` => 10x14).
-    /// Returns the ending `x` coordinate.
-    fn text(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
+    /// Draws `text` with its top at `y`: `px` 2 the rows' size, 1 the small
+    /// one. Returns the ending `x` coordinate.
+    fn text(&mut self, x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
+        match smooth(px) {
+            Some(font) => self.smooth_text(font, x, y, color, text),
+            None => self.dot_text(x, y, px, color, text),
+        }
+    }
+
+    fn smooth_text(&mut self, font: &Font, mut x: u32, y: u32, color: [u8; 3], text: &str) -> u32 {
+        for ch in text.bytes() {
+            let Some((advance, cover)) = font.glyph(ch) else { continue };
+            for row in 0..font.h {
+                let Some(yy) = (y + row).checked_sub(font.cap_top).filter(|&v| (v as usize) < self.h) else { continue };
+                for col in 0..font.cell {
+                    let a = u32::from(cover[(row * font.cell + col) as usize]);
+                    let xx = (x + col) as usize;
+                    if a == 0 || xx >= self.w {
+                        continue;
+                    }
+                    let px = &mut self.rgb[yy as usize * self.w + xx];
+                    for i in 0..3 {
+                        px[i] = ((u32::from(px[i]) * (255 - a) + u32::from(color[i]) * a) / 255) as u8;
+                    }
+                }
+            }
+            x += advance;
+        }
+        x
+    }
+
+    /// The 5x7 dot font, `px` pixels to a dot (`2` => 10x14).
+    fn dot_text(&mut self, mut x: u32, y: u32, px: u32, color: [u8; 3], text: &str) -> u32 {
         let step = (GLYPH.0 + 1) * px;
         for ch in text.bytes() {
             let bits = glyph(ch.to_ascii_uppercase());
@@ -683,7 +805,7 @@ fn upscale_labels(s: &Snapshot) -> (String, String) {
 fn paint_hud(s: &Snapshot) -> Canvas {
     let mut c = Canvas::new(BASE_W, BASE_H, BG);
     let (left, right) = (10u32, BASE_W - 10);
-    let width = |px: u32, t: &str| t.len() as u32 * (GLYPH.0 + 1) * px;
+    let width = text_width;
     // Top strip: pink to cyan.
     for x in 0..BASE_W {
         let t = x as f32 / (BASE_W - 1) as f32;
@@ -715,7 +837,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     row(&mut c, &mut y, "SUBMIT", &format!("{:.1} MS", s.submit_ms), alert(share > 0.6));
     row(&mut c, &mut y, "GPU QUEUE", &format!("{:.1} MS", s.gpu_ms), WHITE);
     row(&mut c, &mut y, "DRAWS", &format!("{}", s.draws), WHITE);
-    row(&mut c, &mut y, "DROPPED", &format!("{}", s.dropped), alert(s.dropped > 0));
+    // White: with ray tracing off its builder's steps are dropped on purpose (~300 a frame).
+    row(&mut c, &mut y, "DROPPED", &format!("{}", s.dropped), WHITE);
     let hitches = s.history_ms.iter().filter(|&&ms| ms > 100.0).count();
     row(&mut c, &mut y, "HITCHES", &format!("{hitches}"), alert(hitches > 0));
     rule(&mut c, &mut y);
@@ -1328,6 +1451,16 @@ mod tests {
             let at = pitch * 5 * scale as usize;
             assert_eq!(&packed[at..at + 4], &border);
         }
+    }
+
+    /// Windows draws the smooth font: capitals start near the top and the
+    /// rows' size is wider than the small one.
+    #[test]
+    fn smooth_font_is_drawn() {
+        let (big, small) = (smooth(2).expect("rows' font"), smooth(1).expect("small font"));
+        assert!(big.cap_top < big.h / 2 && small.cap_top < small.h / 2);
+        assert!(text_width(2, "FPS 60.0") > text_width(1, "FPS 60.0"));
+        assert!(big.glyph(b'8').is_some_and(|(_, c)| c.iter().any(|&a| a > 200)));
     }
 
     #[test]
